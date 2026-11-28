@@ -1,21 +1,31 @@
 import type { TopicConfig } from "./types.js";
+import type { Preset } from "../connection/types.js";
 import { DEFAULT_TOPIC_PARTITIONS, DEFAULT_TOPIC_REPLICATION_FACTOR } from "../shared/defaults.js";
+
+/** Partitions and replication factor from a preset (`Preset.topicDefaults`). */
+export type TopicDefaults = NonNullable<Preset["topicDefaults"]>;
 
 /**
  * Resolve partition/replication-factor for a topic, in priority order:
- * explicit `overrides` > `KAFKA_PARTITIONS`/`KAFKA_REPLICATION_FACTOR` env vars > defaults.
- * An unset or empty env var falls through to the default.
+ * explicit `overrides` > `KAFKA_PARTITIONS`/`KAFKA_REPLICATION_FACTOR` env vars >
+ * `presetDefaults` (a preset's `topicDefaults`) > built-in defaults.
+ * An unset or empty env var falls through to the next source.
  *
  * @throws {Error} If a value is set but invalid: partitions must be a positive
  *   integer, replication factor a positive integer or -1 (broker default).
  */
 export function getTopicConfig(
   topic: string,
-  overrides?: Partial<TopicConfig>
+  overrides?: Partial<TopicConfig>,
+  presetDefaults?: TopicDefaults
 ): { partitions: number; replicationFactor: number } {
-  const partitions = overrides?.partitions ?? fromEnv("KAFKA_PARTITIONS") ?? DEFAULT_TOPIC_PARTITIONS;
+  const partitions =
+    overrides?.partitions ?? fromEnv("KAFKA_PARTITIONS") ?? presetDefaults?.partitions ?? DEFAULT_TOPIC_PARTITIONS;
   const replicationFactor =
-    overrides?.replicationFactor ?? fromEnv("KAFKA_REPLICATION_FACTOR") ?? DEFAULT_TOPIC_REPLICATION_FACTOR;
+    overrides?.replicationFactor ??
+    fromEnv("KAFKA_REPLICATION_FACTOR") ??
+    presetDefaults?.replicationFactor ??
+    DEFAULT_TOPIC_REPLICATION_FACTOR;
 
   if (!isPositiveInt(partitions)) {
     throw new Error(

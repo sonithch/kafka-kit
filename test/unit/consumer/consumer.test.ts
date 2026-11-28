@@ -73,6 +73,11 @@ class FakeProducer {
     }
     this.published.push(options);
   }
+
+  /** Forwards call send(options, kind); the kind is not checked here. */
+  send(options: Parameters<FakeProducer["publish"]>[0]): Promise<void> {
+    return this.publish(options);
+  }
 }
 
 function baseOptions(overrides?: Partial<ConsumerOptions>): ConsumerOptions {
@@ -87,7 +92,7 @@ function baseOptions(overrides?: Partial<ConsumerOptions>): ConsumerOptions {
 describe("Consumer construction", () => {
   it("does not allow auto topic creation by default", () => {
     const { kafka, consumerSpyOptions } = makeFakeKafka();
-    new Consumer(kafka, baseOptions(), undefined, undefined);
+    new Consumer(kafka, baseOptions(), {});
     assert.equal(consumerSpyOptions[0]?.allowAutoTopicCreation, false);
   });
 
@@ -157,7 +162,7 @@ describe("Consumer DLQ routing", () => {
   it("routes unparseable JSON (SyntaxError) to the DLQ, preserving headers and adding origin metadata", async () => {
     const { kafka, deliver } = makeFakeKafka();
     const producer = new FakeProducer();
-    const consumer = new Consumer(kafka, baseOptions(), producer as unknown as Producer);
+    const consumer = new Consumer(kafka, baseOptions(), { producer: producer as unknown as Producer });
 
     await consumer.start(async () => {});
     await deliver(
@@ -183,7 +188,7 @@ describe("Consumer DLQ routing", () => {
   it("routes NonRetryableError thrown by the handler to the DLQ", async () => {
     const { kafka, deliver } = makeFakeKafka();
     const producer = new FakeProducer();
-    const consumer = new Consumer(kafka, baseOptions(), producer as unknown as Producer);
+    const consumer = new Consumer(kafka, baseOptions(), { producer: producer as unknown as Producer });
 
     await consumer.start(async () => {
       throw new NonRetryableError("missing orderId");
@@ -196,7 +201,7 @@ describe("Consumer DLQ routing", () => {
   it("does NOT treat a generic TypeError/RangeError as a poison pill by default", async () => {
     const { kafka, deliver } = makeFakeKafka();
     const producer = new FakeProducer();
-    const consumer = new Consumer(kafka, baseOptions(), producer as unknown as Producer);
+    const consumer = new Consumer(kafka, baseOptions(), { producer: producer as unknown as Producer });
 
     await consumer.start(async () => {
       throw new TypeError("Cannot read properties of undefined (reading 'userId')");
@@ -209,7 +214,7 @@ describe("Consumer DLQ routing", () => {
   it("rethrows transient errors instead of routing them to the DLQ", async () => {
     const { kafka, deliver } = makeFakeKafka();
     const producer = new FakeProducer();
-    const consumer = new Consumer(kafka, baseOptions(), producer as unknown as Producer);
+    const consumer = new Consumer(kafka, baseOptions(), { producer: producer as unknown as Producer });
 
     await consumer.start(async () => {
       throw new Error("connection reset");
@@ -222,7 +227,9 @@ describe("Consumer DLQ routing", () => {
   it("rethrows a poison pill when dlqTopic is false", async () => {
     const { kafka, deliver } = makeFakeKafka();
     const producer = new FakeProducer();
-    const consumer = new Consumer(kafka, baseOptions({ dlqTopic: false }), producer as unknown as Producer);
+    const consumer = new Consumer(kafka, baseOptions({ dlqTopic: false }), {
+      producer: producer as unknown as Producer,
+    });
 
     await consumer.start(async () => {});
     await assert.rejects(() => deliver({ value: Buffer.from("not json"), offset: "1" }));
@@ -231,7 +238,7 @@ describe("Consumer DLQ routing", () => {
 
   it("rethrows a poison pill when no producer is configured", async () => {
     const { kafka, deliver } = makeFakeKafka();
-    const consumer = new Consumer(kafka, baseOptions(), undefined);
+    const consumer = new Consumer(kafka, baseOptions(), { producer: undefined });
 
     await consumer.start(async () => {});
     await assert.rejects(() => deliver({ value: Buffer.from("not json"), offset: "1" }));
@@ -241,7 +248,7 @@ describe("Consumer DLQ routing", () => {
     const { kafka, deliver } = makeFakeKafka();
     const producer = new FakeProducer();
     producer.failNextPublishes = 3;
-    const consumer = new Consumer(kafka, baseOptions(), producer as unknown as Producer);
+    const consumer = new Consumer(kafka, baseOptions(), { producer: producer as unknown as Producer });
 
     await consumer.start(async () => {});
     await assert.rejects(() => deliver({ value: Buffer.from("not json"), offset: "1" }), /refusing to commit offset/);
@@ -252,11 +259,9 @@ describe("Consumer DLQ routing", () => {
     const { kafka, deliver } = makeFakeKafka();
     const producer = new FakeProducer();
     producer.failNextPublishes = 5; // more than maxAttempts below, so it always exhausts
-    const consumer = new Consumer(
-      kafka,
-      baseOptions({ dlqRetry: { maxAttempts: 1, baseDelayMs: 0 } }),
-      producer as unknown as Producer
-    );
+    const consumer = new Consumer(kafka, baseOptions({ dlqRetry: { maxAttempts: 1, baseDelayMs: 0 } }), {
+      producer: producer as unknown as Producer,
+    });
 
     await consumer.start(async () => {});
     await assert.rejects(() => deliver({ value: Buffer.from("not json"), offset: "1" }), /after 1 attempts/);
@@ -265,7 +270,7 @@ describe("Consumer DLQ routing", () => {
   it("joins array-valued headers when forwarding to the DLQ", async () => {
     const { kafka, deliver } = makeFakeKafka();
     const producer = new FakeProducer();
-    const consumer = new Consumer(kafka, baseOptions(), producer as unknown as Producer);
+    const consumer = new Consumer(kafka, baseOptions(), { producer: producer as unknown as Producer });
 
     await consumer.start(async () => {});
     await deliver({
@@ -284,7 +289,7 @@ describe("Consumer DLQ routing", () => {
     const consumer = new Consumer(
       kafka,
       baseOptions({ isPoisonPill: (err) => err instanceof Error && err.message === "bad-shape" }),
-      producer as unknown as Producer
+      { producer: producer as unknown as Producer }
     );
 
     await consumer.start(async () => {

@@ -1,5 +1,7 @@
 import type { CompressionTypes } from "kafkajs";
 import type { Logger } from "../shared/logger.js";
+import type { ProducerTuning } from "../connection/types.js";
+import type { KafkaKitPlugin } from "../plugins/types.js";
 
 /** One message for publish(). */
 export interface PublishMessage {
@@ -30,4 +32,13 @@ export interface ProducerOptions {
   defaultCompression?: CompressionTypes | undefined;
   /** The broker list, only used to name the brokers in connection errors. */
   brokers?: readonly string[] | undefined;
+  /**
+   * kafkajs producer settings. Default: idempotent, 5 in-flight requests
+   * (1 when not idempotent), kafkajs metadataMaxAge.
+   */
+  tuning?: ProducerTuning | undefined;
+  /** Lifecycle hooks; `onSend` runs before every send. Default: none. */
+  plugins?: readonly KafkaKitPlugin[] | undefined;
+  /** Stamp an `x-event-id` header on messages that lack one. Default true. */
+  eventIds?: boolean | undefined;
 }

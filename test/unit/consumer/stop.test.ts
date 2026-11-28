@@ -11,8 +11,7 @@ describe("Consumer.stop() during a retry-topic delay", () => {
     const consumer = new Consumer(
       fake.kafka,
       { groupId: "g", topic: "orders", dlqTopic: false, retry: { topicDelaysMs: [60_000] } },
-      undefined,
-      recordingLogger()
+      { logger: recordingLogger() }
     );
     let calls = 0;
     await consumer.start(async () => {
@@ -34,8 +33,7 @@ describe("Consumer.stop() during a retry-topic delay", () => {
     const consumer = new Consumer(
       fake.kafka,
       { groupId: "g", topic: "orders", dlqTopic: false, retry: { topicDelaysMs: [20] } },
-      undefined,
-      recordingLogger()
+      { logger: recordingLogger() }
     );
     await consumer.start(async () => {});
     await consumer.stop();

@@ -3,6 +3,8 @@ import { createLogger, type Logger } from "../shared/logger.js";
 import { CLIENT_RETRY } from "../shared/defaults.js";
 import { isNonBlankString } from "../shared/validate.js";
 import { getBrokerList } from "./brokers.js";
+import type { ClientTuning } from "../connection/types.js";
+import { pickDefined } from "../connection/resolve.js";
 
 const defaultLogger = createLogger("kafka-kit-client");
 
@@ -20,6 +22,20 @@ export function kafkajsLogLevel(): logLevel {
   return (configured ? KAFKAJS_LEVELS[configured] : undefined) ?? logLevel.WARN;
 }
 
+/** Options of {@link createKafkaClient}. */
+export interface CreateKafkaClientOptions {
+  /** Default: the `KAFKA_BROKERS` env var. */
+  brokers?: string[] | undefined;
+  /** Default: a JSON-lines logger named `kafka-kit-client`. */
+  logger?: Logger | undefined;
+  ssl?: KafkaConfig["ssl"] | undefined;
+  sasl?: KafkaConfig["sasl"] | undefined;
+  /** kafkajs timeouts; unset keys keep the kafkajs defaults. */
+  tuning?: ClientTuning | undefined;
+  /** Appended to the trimmed clientId, e.g. ",ws_az=us-east-1a". Default: none. */
+  clientIdSuffix?: string | undefined;
+}
+
 /**
  * Build a kafkajs `Kafka` client with kafka-kit's default retry
  * policy and a logger bridge: kafkajs logs at or above {@link kafkajsLogLevel}
@@ -27,25 +43,28 @@ export function kafkajsLogLevel(): logLevel {
  *
  * @throws {Error} If `clientId` is empty, or no valid brokers are configured.
  */
-export function createKafkaClient(
-  clientId: string,
-  options?: {
-    brokers?: string[] | undefined;
-    logger?: Logger | undefined;
-    ssl?: KafkaConfig["ssl"] | undefined;
-    sasl?: KafkaConfig["sasl"] | undefined;
-  }
-): Kafka {
+export function createKafkaClient(clientId: string, options?: CreateKafkaClientOptions): Kafka {
+  return new Kafka(buildKafkaConfig(clientId, options));
+}
+
+/**
+ * The kafkajs config behind {@link createKafkaClient}. Optional settings are
+ * set only when given, so kafkajs keeps its own defaults.
+ *
+ * @throws {Error} If `clientId` is empty, or no valid brokers are configured.
+ */
+export function buildKafkaConfig(clientId: string, options?: CreateKafkaClientOptions): KafkaConfig {
   if (!isNonBlankString(clientId)) {
     throw new Error("kafkajs clientId is required and cannot be empty");
   }
 
-  const cleanClientId = clientId.trim();
+  const cleanClientId = clientId.trim() + (options?.clientIdSuffix ?? "");
   const brokers = getBrokerList(options?.brokers);
   const log = options?.logger ?? defaultLogger;
   log.info("Kafka client configured", { brokers, clientId: cleanClientId });
 
   const config: KafkaConfig = {
+    ...pickDefined(options?.tuning ?? {}),
     clientId: cleanClientId,
     brokers,
     logLevel: kafkajsLogLevel(),
@@ -67,5 +86,5 @@ export function createKafkaClient(
   // Set only when given, so the config also type-checks under exactOptionalPropertyTypes.
   if (options?.ssl !== undefined) config.ssl = options.ssl;
   if (options?.sasl !== undefined) config.sasl = options.sasl;
-  return new Kafka(config);
+  return config;
 }

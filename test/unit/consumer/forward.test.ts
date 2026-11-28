@@ -3,27 +3,34 @@ import assert from "node:assert/strict";
 import type { KafkaMessage } from "kafkajs";
 import type { Producer } from "../../../src/producer/producer.js";
 import type { PublishOptions } from "../../../src/producer/types.js";
+import type { SendKind } from "../../../src/plugins/types.js";
 import { forwardFailedMessage, type ForwardParams } from "../../../src/consumer/forward.js";
 import { recordingLogger } from "../../helpers/logger.js";
 
 const silent = { info: () => {}, warn: () => {}, error: () => {} };
 
-function fakeProducer(failures = 0) {
+function fakeProducer(failures = 0, eventIds = false) {
   const published: PublishOptions[] = [];
+  const kinds: SendKind[] = [];
+  const sentIds: (string | undefined)[] = [];
   let calls = 0;
   const producer = {
-    publish: async (options: PublishOptions) => {
+    eventIds,
+    send: async (options: PublishOptions, kind: SendKind) => {
       calls++;
+      kinds.push(kind);
+      sentIds.push(options.messages[0]?.headers?.["x-event-id"]);
       if (calls <= failures) throw new Error("broker down");
       published.push(options);
     },
   } as unknown as Producer;
-  return { producer, published, calls: () => calls };
+  return { producer, published, kinds, sentIds, calls: () => calls };
 }
 
 function params(overrides: Partial<ForwardParams>): ForwardParams {
   return {
     producer: fakeProducer().producer,
+    kind: "dlq",
     destination: "orders.dlq",
     sourceTopic: "orders",
     partition: 1,
@@ -117,6 +124,60 @@ describe("forwardFailedMessage", () => {
     assert.doesNotMatch(JSON.stringify(logger.entries), /4242-secret/);
     const last = logger.entries.at(-1);
     assert.equal(last?.context?.valueBytes, 22);
+  });
+
+  it("sends with the forward kind on every attempt", async () => {
+    const dlq = fakeProducer(1);
+    await forwardFailedMessage(params({ producer: dlq.producer, retry: { maxAttempts: 2, baseDelayMs: 0 } }));
+    assert.deepEqual(dlq.kinds, ["dlq", "dlq"]);
+
+    const retry = fakeProducer();
+    await forwardFailedMessage(params({ producer: retry.producer, kind: "retry", destination: "orders.retry.1" }));
+    assert.deepEqual(retry.kinds, ["retry"]);
+  });
+
+  it("keeps the incoming x-event-id so a retry chain has one id", async () => {
+    const { producer, published } = fakeProducer();
+    const message = {
+      key: null,
+      value: Buffer.from("{}"),
+      offset: "5",
+      timestamp: "0",
+      headers: { "x-event-id": Buffer.from("evt-1") },
+    } as unknown as KafkaMessage;
+
+    await forwardFailedMessage(params({ producer, message }));
+
+    assert.equal(published[0].messages[0].headers?.["x-event-id"], "evt-1");
+  });
+
+  it("gives a message without an id the same new id on every attempt", async () => {
+    const { producer, published, calls } = fakeProducer(0, true);
+    const failing = fakeProducer(1, true);
+    await forwardFailedMessage(params({ producer }));
+    await forwardFailedMessage(params({ producer: failing.producer, retry: { maxAttempts: 2, baseDelayMs: 0 } }));
+
+    assert.equal(calls(), 1);
+    assert.match(published[0].messages[0].headers?.["x-event-id"] ?? "", /^[0-9a-f-]{36}$/);
+    assert.equal(failing.calls(), 2);
+    assert.equal(failing.sentIds.length, 2);
+    assert.equal(failing.sentIds[0], failing.sentIds[1]);
+  });
+
+  it("adds no id when the producer has eventIds off", async () => {
+    const { producer, published } = fakeProducer(0, false);
+    await forwardFailedMessage(params({ producer }));
+    assert.equal("x-event-id" in (published[0].messages[0].headers ?? {}), false);
+  });
+
+  it("logs 0 value bytes for a tombstone once attempts run out", async () => {
+    const { producer } = fakeProducer(Infinity);
+    const logger = recordingLogger();
+    const message = { key: null, value: null, offset: "5", timestamp: "0", headers: {} } as unknown as KafkaMessage;
+    await assert.rejects(() =>
+      forwardFailedMessage(params({ producer, logger, message, retry: { maxAttempts: 1, baseDelayMs: 0 } }))
+    );
+    assert.equal(logger.entries.at(-1)?.context?.valueBytes, 0);
   });
 
   it("logs the given reason, or the poison-pill one by default", async () => {

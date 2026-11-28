@@ -1,10 +1,15 @@
 import type { EachMessagePayload, KafkaMessage } from "kafkajs";
 import type { Producer } from "../producer/producer.js";
+import type { DeliveryEvent, DeliveryOutcome, KafkaKitPlugin } from "../plugins/types.js";
+import { composeDelivery, emitSafe } from "../plugins/run.js";
 import type { Logger } from "../shared/logger.js";
-import type { ConsumerHandler, ConsumerOptions } from "./types.js";
+import { DEFAULT_DEDUP_TTL_MS } from "../shared/defaults.js";
+import type { ForwardParams } from "./forward.js";
+import type { ConsumedMessage, ConsumerHandler, ConsumerOptions } from "./types.js";
 import { DeserializationError, isGroupMembershipError } from "./errors.js";
 import { forwardFailedMessage } from "./forward.js";
 import { toConsumedMessage } from "./message.js";
+import { messageDedupKey } from "./dedup.js";
 import { retryTopicName, runWithRetries, waitUntilDue } from "./retry.js";
 
 export interface MessageHandlerDeps {
@@ -19,12 +24,19 @@ export interface MessageHandlerDeps {
   signal?: AbortSignal;
   /** Delay (ms) of each retry stage; stage N waits `retryDelaysMs[N-1]`. Empty = no retry topics. */
   retryDelaysMs: number[];
+  /** Delivery hooks (wrapDelivery, onDeliveryResult). Default: none. */
+  plugins?: readonly KafkaKitPlugin[] | undefined;
+  /** Dedup claim lease in ms: the consumer session timeout. Only used with `options.dedup`. */
+  dedupLeaseMs: number;
 }
 
 /**
  * Process one message from stage `stage` (0 = main topic, N = retry topic N):
- * wait until it's due, JSON-parse it (tombstones pass through as `null`), run
- * `handler` with in-place retries, and on failure route it via {@link routeFailure}.
+ * wait until it's due, then run the delivery inside the plugins'
+ * `wrapDelivery` (see {@link deliver}). The retry-topic wait is never inside
+ * a plugin wrapper.
+ *
+ * @throws When the message must be redelivered (kafkajs then does not commit it).
  */
 export async function handleMessage<T>(
   deps: MessageHandlerDeps,
@@ -34,7 +46,6 @@ export async function handleMessage<T>(
 ): Promise<void> {
   const { message, partition } = payload;
   const heartbeat = () => payload.heartbeat();
-  const pause = () => payload.pause();
   const { options } = deps;
   // The topic this message was read from; partition and offset refer to it.
   const topic = stage === 0 ? options.topic : retryTopicName(options.topic, stage);
@@ -46,20 +57,121 @@ export async function handleMessage<T>(
     await waitUntilDue(Number(message.timestamp) + delayMs, heartbeat, deps.signal);
   }
 
+  const consumed = toConsumedMessage(message);
+  const event: DeliveryEvent = {
+    groupId: options.groupId,
+    topic,
+    partition,
+    offset: message.offset,
+    stage,
+    headers: consumed.headers,
+  };
+  const plugins = deps.plugins ?? [];
+  const delivery: Delivery<T> = { deps, handler, stage, topic, payload, consumed, attempts: 0 };
+
+  await composeDelivery(
+    plugins,
+    event,
+    async () => {
+      const startedAt = performance.now();
+      const report = (outcome: DeliveryOutcome, error: unknown) => {
+        emitSafe(
+          plugins,
+          "onDeliveryResult",
+          {
+            ...event,
+            outcome,
+            attempts: delivery.attempts,
+            durationMs: performance.now() - startedAt,
+            ...(error === undefined ? {} : { error }),
+          },
+          deps.logger
+        );
+      };
+      try {
+        const { outcome, error } = await deliver(delivery);
+        report(outcome, error);
+      } catch (err) {
+        report("redelivered", delivery.handlerError ?? err);
+        throw err;
+      }
+    },
+    deps.logger
+  );
+}
+
+interface Delivery<T> {
+  deps: MessageHandlerDeps;
+  handler: ConsumerHandler<T>;
+  stage: number;
+  topic: string;
+  payload: EachMessagePayload;
+  consumed: ConsumedMessage;
+  /** Handler calls so far. */
+  attempts: number;
+  /** Why the handler (or decoding) failed, once it has. */
+  handlerError?: unknown;
+}
+
+/**
+ * One delivery: claim the dedup key (a duplicate is committed without
+ * calling the handler), JSON-parse the value (tombstones pass through as
+ * `null`), run the handler with in-place retries, then complete the key, or
+ * release it and route the failure via {@link routeFailure}.
+ *
+ * @returns How the delivery ended, when it can be committed.
+ * @throws When the message must be redelivered.
+ */
+async function deliver<T>(d: Delivery<T>): Promise<{ outcome: DeliveryOutcome; error?: unknown }> {
+  const { deps, handler, stage, topic, payload, consumed } = d;
+  const { message, partition } = payload;
+  const { options, logger } = deps;
+  const heartbeat = () => payload.heartbeat();
+  const pause = () => payload.pause();
+  const dedup = options.dedup;
+  const key = dedup ? messageDedupKey(dedup.key, options.groupId, consumed) : undefined;
+
+  if (dedup && key !== undefined && !(await dedup.store.claim(key, deps.dedupLeaseMs))) {
+    logger.debug?.("Skipping duplicate message", {
+      topic,
+      partition,
+      offset: message.offset,
+      groupId: options.groupId,
+    });
+    return { outcome: "duplicate" };
+  }
+
   try {
     const parsed = decode(message, topic, partition) as T;
     const context = { topic, partition, heartbeat, pause };
-    const consumed = toConsumedMessage(message);
-    await runWithRetries(() => handler(parsed, consumed, context), {
-      policy: options.retry,
-      isPoisonPill: deps.isPoisonPill,
-      heartbeat,
-      logger: deps.logger,
-      topic,
-    });
+    await runWithRetries(
+      () => {
+        d.attempts++;
+        return handler(parsed, consumed, context);
+      },
+      { policy: options.retry, isPoisonPill: deps.isPoisonPill, heartbeat, logger, topic }
+    );
   } catch (err) {
-    await routeFailure(deps, { stage, topic, partition, message, error: err, heartbeat });
+    d.handlerError = err;
+    if (dedup && key !== undefined) {
+      await dedup.store.release(key).catch((storeError: unknown) => {
+        logStoreError(logger, "release", topic, storeError);
+      });
+    }
+    const kind = await routeFailure(deps, { stage, topic, partition, message, error: err, heartbeat });
+    return { outcome: kind === "retry" ? "retried" : "dlq", error: err };
   }
+
+  if (dedup && key !== undefined) {
+    await dedup.store.complete(key, dedup.ttlMs ?? DEFAULT_DEDUP_TTL_MS).catch((storeError: unknown) => {
+      logStoreError(logger, "complete", topic, storeError);
+    });
+  }
+  return { outcome: "processed" };
+}
+
+function logStoreError(logger: Logger, call: "complete" | "release", topic: string, error: unknown): void {
+  logger.error(`Dedup store ${call}() failed; continuing`, { topic, error: String(error) });
 }
 
 /**
@@ -86,8 +198,8 @@ interface Failure {
 }
 
 /**
- * Decide where a failed message goes. Returning commits its offset;
- * throwing makes kafkajs redeliver it.
+ * Decide where a failed message goes and forward it there. Returning (the
+ * route taken) commits its offset; throwing makes kafkajs redeliver it.
  * - group membership error (rebalance) → rethrow, never route
  * - poison pill + DLQ (default `${topic}.dlq`) → DLQ
  * - poison pill, `dlqTopic: false` → rethrow (retrying can't help)
@@ -95,7 +207,7 @@ interface Failure {
  * - retry policy, last stage + DLQ → DLQ
  * - otherwise → rethrow
  */
-async function routeFailure(deps: MessageHandlerDeps, failure: Failure): Promise<void> {
+async function routeFailure(deps: MessageHandlerDeps, failure: Failure): Promise<ForwardParams["kind"]> {
   const { options, producer, logger } = deps;
   const { stage, topic, partition, message, error, heartbeat } = failure;
 
@@ -116,7 +228,7 @@ async function routeFailure(deps: MessageHandlerDeps, failure: Failure): Promise
       retry: options.dlqRetry,
       ...route,
     });
-    return;
+    return route.kind;
   }
 
   logger.error(
@@ -134,6 +246,7 @@ async function routeFailure(deps: MessageHandlerDeps, failure: Failure): Promise
 }
 
 interface Route {
+  kind: ForwardParams["kind"];
   destination: string;
   reason?: string;
   headers?: Record<string, string>;
@@ -143,11 +256,12 @@ interface Route {
 function pickRoute(deps: MessageHandlerDeps, stage: number, poisonPill: boolean): Route | undefined {
   const { options, dlqTopic } = deps;
   if (poisonPill) {
-    return dlqTopic ? { destination: dlqTopic } : undefined;
+    return dlqTopic ? { kind: "dlq", destination: dlqTopic } : undefined;
   }
   if (!options.retry) return undefined;
   if (stage < deps.retryDelaysMs.length) {
     return {
+      kind: "retry",
       destination: retryTopicName(options.topic, stage + 1),
       reason: "Handler retries exhausted, moving message to retry topic",
       headers: { "x-retry-count": String(stage + 1) },
@@ -155,6 +269,7 @@ function pickRoute(deps: MessageHandlerDeps, stage: number, poisonPill: boolean)
   }
   if (dlqTopic) {
     return {
+      kind: "dlq",
       destination: dlqTopic,
       reason: "All retries exhausted, forwarding to DLQ",
       headers: { "x-retry-count": String(stage) },

@@ -44,8 +44,7 @@ describe("Consumer startup failure", () => {
     const consumer = new Consumer(
       fake.kafka,
       { groupId: "g", topic: "orders", retry: { topicDelaysMs: [10] } },
-      undefined,
-      { info: () => {}, warn: () => {}, error: () => {} }
+      { logger: { info: () => {}, warn: () => {}, error: () => {} } }
     );
     fake.consumers[1].failSubscribe = true;
     await assert.rejects(() => consumer.start(async () => {}));
@@ -65,11 +64,13 @@ describe("Consumer crash recovery", () => {
 
   async function started() {
     const fake = makeFakeKafka();
-    const consumer = new Consumer(fake.kafka, { groupId: "g", topic: "orders" }, undefined, {
-      info: () => {},
-      warn: () => {},
-      error: () => {},
-    });
+    const consumer = new Consumer(
+      fake.kafka,
+      { groupId: "g", topic: "orders" },
+      {
+        logger: { info: () => {}, warn: () => {}, error: () => {} },
+      }
+    );
     await consumer.start(async () => {});
     return { fake, consumer, raw: fake.consumers[0] };
   }

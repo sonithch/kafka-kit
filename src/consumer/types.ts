@@ -57,6 +57,33 @@ export interface ConsumerRetryPolicy {
   topicDelaysMs?: number[] | undefined;
 }
 
+/**
+ * Storage for consumer dedup (see {@link DedupOptions}). Keys are
+ * `${groupId}:${eventId}`. A Redis store maps to `SET NX PX`, `SET PX` and `DEL`.
+ */
+export interface DedupStore {
+  /** Reserve `key` for `leaseMs` ms. Resolves false if the key is already claimed or completed. */
+  claim(key: string, leaseMs: number): Promise<boolean>;
+  /** Mark `key` as done and keep it for `ttlMs` ms. */
+  complete(key: string, ttlMs: number): Promise<void>;
+  /** Drop a claim after a failure, so a retry or redelivery can run. */
+  release(key: string): Promise<void>;
+}
+
+/**
+ * Skip messages this group has already processed, by event id. The claim
+ * is a lease (the session timeout), so a crash mid-handler does not lose
+ * the redelivered message.
+ */
+export interface DedupOptions {
+  /** Where claims and completed keys are kept. */
+  store: DedupStore;
+  /** How long a completed key is kept, in ms. Default 86400000 (24 h). */
+  ttlMs?: number | undefined;
+  /** Dedup key for a message. Default: the `x-event-id` header. Return undefined to not dedup that message. */
+  key?: ((message: ConsumedMessage) => string | undefined) | undefined;
+}
+
 /** Options for a consumer; every optional prop also accepts an explicit `undefined`. */
 export interface ConsumerOptions {
   /** Consumer group id; required and non-blank. Retry stage N uses `${groupId}.retry.N`. */
@@ -89,6 +116,12 @@ export interface ConsumerOptions {
    * it. See {@link ConsumerRetryPolicy}.
    */
   retry?: ConsumerRetryPolicy | undefined;
+  /**
+   * Skip duplicates of messages this group already processed. A duplicate
+   * is committed without calling the handler. Default: none (at-least-once).
+   * See {@link DedupOptions}.
+   */
+  dedup?: DedupOptions | undefined;
 }
 
 /** Arguments of KafkaService.consume(). */

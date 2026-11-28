@@ -19,7 +19,11 @@ describe("AdminClient.getClusterHealth timeout", () => {
       },
     });
     const logger = recordingLogger();
-    const admin = new AdminClient(raw as unknown as Admin, logger, 60_000, 20);
+    const admin = new AdminClient(raw as unknown as Admin, {
+      logger,
+      healthCheckTtlMs: 60_000,
+      healthCheckTimeoutMs: 20,
+    });
 
     assert.deepEqual(await within(admin.getClusterHealth(), 500), { isHealthy: false, brokers: 0 });
     assert.ok(
@@ -33,14 +37,18 @@ describe("AdminClient.getClusterHealth timeout", () => {
 
   it("also times out a connect that never completes", async () => {
     const raw = makeFakeRawAdmin({ connect: never });
-    const admin = new AdminClient(raw as unknown as Admin, recordingLogger(), 60_000, 20);
+    const admin = new AdminClient(raw as unknown as Admin, {
+      logger: recordingLogger(),
+      healthCheckTtlMs: 60_000,
+      healthCheckTimeoutMs: 20,
+    });
     assert.deepEqual(await within(admin.getClusterHealth(), 500), { isHealthy: false, brokers: 0 });
   });
 
   it("defaults the timeout to DEFAULT_HEALTH_CHECK_TIMEOUT_MS", async () => {
     assert.equal(DEFAULT_HEALTH_CHECK_TIMEOUT_MS, 800);
     const raw = makeFakeRawAdmin({ describeCluster: never });
-    const admin = new AdminClient(raw as unknown as Admin, recordingLogger(), 60_000);
+    const admin = new AdminClient(raw as unknown as Admin, { logger: recordingLogger(), healthCheckTtlMs: 60_000 });
     const started = Date.now();
     assert.equal((await within(admin.getClusterHealth(), 2000)).isHealthy, false);
     assert.ok(Date.now() - started >= DEFAULT_HEALTH_CHECK_TIMEOUT_MS - 50);

@@ -2,27 +2,53 @@ import type { Admin } from "kafkajs";
 import type { Logger } from "../shared/logger.js";
 import type { TopicConfig } from "./types.js";
 import { sleep } from "../shared/backoff.js";
-import { TOPIC_LEADER_POLL_MS, TOPIC_LEADER_TIMEOUT_MS } from "../shared/defaults.js";
-import { getTopicConfig } from "./topic-config.js";
+import { PRESET_NAME_CUSTOM, TOPIC_LEADER_POLL_MS, TOPIC_LEADER_TIMEOUT_MS } from "../shared/defaults.js";
+import { getTopicConfig, type TopicDefaults } from "./topic-config.js";
+import { MissingTopicsError } from "./errors.js";
 import { isTopicAlreadyExistsError, isTransientTopicError } from "./topic-errors.js";
+
+/** How {@link ensureTopics} treats missing topics. */
+export interface EnsureTopicsOptions {
+  /** A preset's partitions and replication factor, below the env vars (see {@link getTopicConfig}). Default: none. */
+  topicDefaults?: TopicDefaults | undefined;
+  /** false = only check that the topics exist; never call createTopics. Default true. */
+  canCreateTopics?: boolean | undefined;
+  /** Named in MissingTopicsError. Default "custom". */
+  presetName?: string | undefined;
+}
 
 /**
  * Create any topics in `topics` that don't already exist, with partition
  * counts resolved via {@link getTopicConfig}. Tolerates a concurrent
  * caller winning the create race (TOPIC_ALREADY_EXISTS), then waits for
  * the new partitions to have serving leaders. `admin` must be connected.
+ * With `canCreateTopics: false`, it only lists topics and never creates any.
  *
+ * @throws {MissingTopicsError} With `canCreateTopics: false`, if any topic is missing; lists all of them.
  * @throws {Error} On any topic-creation failure other than TOPIC_ALREADY_EXISTS, or if leaders aren't ready in time.
  */
-export async function ensureTopics(admin: Admin, logger: Logger, topics: (string | TopicConfig)[]): Promise<void> {
+export async function ensureTopics(
+  admin: Admin,
+  logger: Logger,
+  topics: (string | TopicConfig)[],
+  options: EnsureTopicsOptions = {}
+): Promise<void> {
   const existingTopics = await admin.listTopics();
-  const topicsToCreate = topics
+  const missing = topics
     .map((item) => (typeof item === "string" ? { topic: item } : item))
-    .filter((t) => !existingTopics.includes(t.topic))
-    .map((t) => {
-      const { partitions, replicationFactor } = getTopicConfig(t.topic, t);
-      return { topic: t.topic, numPartitions: partitions, replicationFactor };
-    });
+    .filter((t) => !existingTopics.includes(t.topic));
+
+  if (options.canCreateTopics === false) {
+    if (missing.length > 0) {
+      throw new MissingTopicsError([...new Set(missing.map((t) => t.topic))], options.presetName ?? PRESET_NAME_CUSTOM);
+    }
+    return;
+  }
+
+  const topicsToCreate = missing.map((t) => {
+    const { partitions, replicationFactor } = getTopicConfig(t.topic, t, options.topicDefaults);
+    return { topic: t.topic, numPartitions: partitions, replicationFactor };
+  });
 
   if (topicsToCreate.length > 0) {
     logger.info("Creating Kafka topics", {

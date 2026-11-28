@@ -2,8 +2,9 @@ import type { Kafka } from "kafkajs";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { DEFAULT_HEALTH_CHECK_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_TTL_MS } from "../shared/defaults.js";
 import { hasNonBlankOption } from "../shared/validate.js";
-import { getBrokerList } from "../client/brokers.js";
 import { createKafkaClient } from "../client/create-client.js";
+import { resolveConfig, type ResolvedConfig } from "../connection/resolve.js";
+import type { KafkaKitPlugin } from "../plugins/types.js";
 import { Producer } from "../producer/producer.js";
 import type { PublishOptions } from "../producer/types.js";
 import { Consumer } from "../consumer/consumer.js";
@@ -13,7 +14,8 @@ import { resolveDlqTopic } from "../consumer/dlq-topic.js";
 import { AdminClient } from "../admin/admin-client.js";
 import type { ClusterHealth, TopicConfig } from "../admin/types.js";
 import { shutdownOnSignals } from "./shutdown.js";
-import type { KafkaServiceOptions, ShutdownOptions } from "./types.js";
+import { createProbes } from "./probes.js";
+import type { KafkaServiceOptions, ProbeOptions, Probes, ShutdownOptions } from "./types.js";
 
 /** Unified Kafka client: one shared producer and admin per service; each consumer has its own connections. */
 export class KafkaService {
@@ -24,35 +26,59 @@ export class KafkaService {
   private readonly logger: Logger;
   /** Resolved broker list, used to name brokers in connection errors; undefined with a caller-supplied `kafka`. */
   private readonly brokers: readonly string[] | undefined;
+  /** Options merged with the preset; see {@link resolveConfig}. */
+  private readonly config: ResolvedConfig;
+  private readonly plugins: readonly KafkaKitPlugin[];
 
-  /** @throws {Error} If `clientId` is empty, or no valid brokers are configured. */
+  /**
+   * Resolves `options` with `options.preset` (see {@link KafkaServiceOptions.preset})
+   * and logs each preset warning once, at warn.
+   *
+   * @throws {Error} If `clientId` is empty, or no valid brokers are configured.
+   * @throws {Error} Naming the preset: `defaultCompression` not in its codecs,
+   *   `idempotent: true` on a cluster without idempotence, or an invalid `clientIdSuffix`.
+   */
   constructor(options: KafkaServiceOptions) {
     if (!hasNonBlankOption(options, "clientId")) {
       throw new Error("KafkaService requires a non-empty 'clientId'");
     }
 
     this.logger = options.logger ?? createLogger("kafka-kit");
-    this.brokers = options.kafka ? undefined : getBrokerList(options.brokers);
+    this.config = resolveConfig(options);
+    this.brokers = this.config.brokers;
+    this.plugins = options.plugins ?? [];
+    for (const warning of this.config.warnings) {
+      this.logger.warn("Kafka preset warning", { preset: this.config.presetName, warning });
+    }
+
+    const clientConfig = this.config.clientConfig;
     this.kafka =
       options.kafka ??
       createKafkaClient(options.clientId, {
         brokers: [...(this.brokers ?? [])],
         logger: this.logger,
-        ssl: options.ssl,
-        sasl: options.sasl,
+        ssl: clientConfig?.ssl,
+        sasl: clientConfig?.sasl,
+        tuning: clientConfig?.tuning,
+        clientIdSuffix: clientConfig?.clientIdSuffix,
       });
     this.producer = new Producer(this.kafka, {
       logger: this.logger,
-      defaultCompression: options.defaultCompression,
+      defaultCompression: this.config.defaultCompression,
       brokers: this.brokers,
+      tuning: this.config.producer,
+      plugins: this.plugins,
+      eventIds: options.eventIds,
     });
-    this.admin = new AdminClient(
-      this.kafka.admin(),
-      this.logger,
-      options.healthCheckTtlMs ?? DEFAULT_HEALTH_CHECK_TTL_MS,
-      options.healthCheckTimeoutMs ?? DEFAULT_HEALTH_CHECK_TIMEOUT_MS,
-      this.brokers
-    );
+    this.admin = new AdminClient(this.kafka.admin(), {
+      logger: this.logger,
+      healthCheckTtlMs: options.healthCheckTtlMs ?? DEFAULT_HEALTH_CHECK_TTL_MS,
+      healthCheckTimeoutMs: options.healthCheckTimeoutMs ?? DEFAULT_HEALTH_CHECK_TIMEOUT_MS,
+      brokers: this.brokers,
+      topicDefaults: this.config.topicDefaults,
+      canCreateTopics: this.config.capabilities.canCreateTopics,
+      presetName: this.config.presetName,
+    });
   }
 
   /** See {@link Producer.publish}. */
@@ -63,11 +89,14 @@ export class KafkaService {
   /**
    * Start a new {@link Consumer} and register it for {@link disconnect}.
    * Creates its retry topics and DLQ first if missing (the main topic is
-   * yours to create, since its partition count matters). The consumer is
+   * yours to create, since its partition count matters). When the preset
+   * cannot create topics, it only checks that they exist, before any
+   * consumer connects. The consumer is
    * only registered once `start()` succeeds; a failed start is logged and
    * rethrown without leaving an orphaned consumer behind.
    *
    * @throws {Error} If `handler` is not a function, or the options are invalid (see {@link Consumer}).
+   * @throws {MissingTopicsError} If the preset cannot create topics and a retry topic or the DLQ is missing.
    * @throws Rethrows any error from topic creation or {@link Consumer.start}.
    */
   async consume<T>(options: ConsumeOptions<T>): Promise<Consumer> {
@@ -75,7 +104,13 @@ export class KafkaService {
     if (typeof options.handler !== "function") {
       throw new Error("consume() requires a valid handler function");
     }
-    const consumer = new Consumer(this.kafka, options, this.producer, this.logger, this.brokers);
+    const consumer = new Consumer(this.kafka, options, {
+      producer: this.producer,
+      logger: this.logger,
+      brokers: this.brokers,
+      tuning: this.config.consumer,
+      plugins: this.plugins,
+    });
     const dlqTopic = resolveDlqTopic(options);
 
     try {
@@ -106,6 +141,30 @@ export class KafkaService {
   /** See {@link AdminClient.getClusterHealth}. Cached for `healthCheckTtlMs`; never throws. */
   async getClusterHealth(): Promise<ClusterHealth> {
     return this.admin.getClusterHealth();
+  }
+
+  /**
+   * Kubernetes-style health checks over the registered consumers (see
+   * {@link consume}) and {@link getClusterHealth}:
+   * - `readiness()`: ok when every consumer stage has joined its group since
+   *   its last (re)start and the cluster is healthy. A rebalance does not fail it.
+   * - `liveness()`: fails only when a stage restarted `maxConsecutiveRestarts`
+   *   (default 5) times in a row without rejoining. A broker outage never fails it.
+   * - `handler(kind)`: a `node:http` handler sending 200 or 503 with the
+   *   result as JSON (group ids, topics and states only; no brokers or secrets).
+   *
+   * Each check reads the current state; call probes() once and reuse it.
+   *
+   * @throws {Error} If `maxConsecutiveRestarts` is not a positive integer.
+   */
+  probes(options?: ProbeOptions): Probes {
+    return createProbes(
+      {
+        stages: () => this.consumers.flatMap((c) => c.status()),
+        health: () => this.getClusterHealth(),
+      },
+      options
+    );
   }
 
   /**

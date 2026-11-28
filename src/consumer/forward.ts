@@ -1,13 +1,23 @@
+import { randomUUID } from "node:crypto";
 import type { KafkaMessage } from "kafkajs";
 import type { Producer } from "../producer/producer.js";
+import type { SendKind } from "../plugins/types.js";
 import type { Logger } from "../shared/logger.js";
 import type { DlqRetryPolicy } from "./types.js";
 import { sleep, withJitter } from "../shared/backoff.js";
 import { DEFAULT_DLQ_PUBLISH_BASE_DELAY_MS, DEFAULT_DLQ_PUBLISH_MAX_ATTEMPTS } from "../shared/defaults.js";
+import {
+  EVENT_ID_HEADER,
+  ORIGIN_OFFSET_HEADER,
+  ORIGIN_PARTITION_HEADER,
+  ORIGIN_TOPIC_HEADER,
+} from "../shared/headers.js";
 import { toStringHeaders } from "./message.js";
 
 export interface ForwardParams {
   producer: Producer;
+  /** Whether `destination` is a retry topic or the DLQ; plugins see it as the send kind. */
+  kind: Exclude<SendKind, "publish">;
   /** The DLQ or the next retry topic. */
   destination: string;
   /** Topic the message was read from (a retry topic past stage 0). */
@@ -27,7 +37,10 @@ export interface ForwardParams {
 
 /**
  * Republish a failed message to the DLQ or a retry topic, retrying the
- * publish with backoff. Keeps the original bytes/headers as-is and adds
+ * publish with backoff. Keeps the original bytes/headers as-is (so the
+ * `x-event-id` stays the same across hops; a message without one gets one
+ * here, the same on every attempt, unless the producer's `eventIds` is false)
+ * and adds
  * failure metadata as extra headers (x-origin-*, x-exception-message,
  * x-failed-at) so the record stays directly replayable to the source topic.
  *
@@ -36,10 +49,13 @@ export interface ForwardParams {
  * @throws heartbeat()'s error if the group rebalances between attempts.
  */
 export async function forwardFailedMessage(params: ForwardParams): Promise<void> {
-  const { producer, destination, sourceTopic, partition, message, error, logger } = params;
+  const { producer, kind, destination, sourceTopic, partition, message, error, logger } = params;
   // Keep the first origin when a message moves through retry topics.
   const originHeaders = toStringHeaders(message.headers);
-  const isFromRetryTopic = "x-origin-topic" in originHeaders;
+  const isFromRetryTopic = ORIGIN_TOPIC_HEADER in originHeaders;
+  // Chosen once, so a timed-out attempt that did land has the same id as the retry of it.
+  const newEventId = producer.eventIds ? randomUUID() : undefined;
+  const eventId = EVENT_ID_HEADER in originHeaders ? originHeaders[EVENT_ID_HEADER] : newEventId;
   const maxAttempts = params.retry?.maxAttempts ?? DEFAULT_DLQ_PUBLISH_MAX_ATTEMPTS;
   const baseDelayMs = params.retry?.baseDelayMs ?? DEFAULT_DLQ_PUBLISH_BASE_DELAY_MS;
   const jitter = params.retry?.jitter ?? true;
@@ -54,29 +70,33 @@ export async function forwardFailedMessage(params: ForwardParams): Promise<void>
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      await producer.publish({
-        topic: destination,
-        messages: [
-          {
-            // Raw bytes: decoding a binary key would change its partition on replay.
-            key: message.key,
-            value: message.value,
-            headers: {
-              ...originHeaders,
-              ...(isFromRetryTopic
-                ? {}
-                : {
-                    "x-origin-topic": sourceTopic,
-                    "x-origin-partition": String(partition),
-                    "x-origin-offset": message.offset,
-                  }),
-              "x-exception-message": String(error),
-              "x-failed-at": String(Date.now()),
-              ...params.headers,
+      await producer.send(
+        {
+          topic: destination,
+          messages: [
+            {
+              // Raw bytes: decoding a binary key would change its partition on replay.
+              key: message.key,
+              value: message.value,
+              headers: {
+                ...originHeaders,
+                ...(eventId === undefined ? {} : { [EVENT_ID_HEADER]: eventId }),
+                ...(isFromRetryTopic
+                  ? {}
+                  : {
+                      [ORIGIN_TOPIC_HEADER]: sourceTopic,
+                      [ORIGIN_PARTITION_HEADER]: String(partition),
+                      [ORIGIN_OFFSET_HEADER]: message.offset,
+                    }),
+                "x-exception-message": String(error),
+                "x-failed-at": String(Date.now()),
+                ...params.headers,
+              },
             },
-          },
-        ],
-      });
+          ],
+        },
+        kind
+      );
       return;
     } catch (publishErr) {
       logger.error("Failed to forward message", {

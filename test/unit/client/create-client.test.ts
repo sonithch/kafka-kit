@@ -1,7 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { logLevel } from "kafkajs";
-import { createKafkaClient, kafkajsLogLevel } from "../../../src/client/create-client.js";
+import { buildKafkaConfig, createKafkaClient, kafkajsLogLevel } from "../../../src/client/create-client.js";
+import { CLIENT_RETRY } from "../../../src/shared/defaults.js";
 
 describe("createKafkaClient", () => {
   it("throws for an empty or blank clientId", () => {
@@ -81,5 +82,56 @@ describe("createKafkaClient", () => {
     }
     assert.ok(logs.includes("info:joined group"));
     assert.ok(logs.includes("debug:fetch"));
+  });
+});
+
+describe("buildKafkaConfig", () => {
+  const quiet = { info: () => {}, warn: () => {}, error: () => {} };
+
+  it("sets tuning keys only when they are defined", () => {
+    const config = buildKafkaConfig("svc", {
+      brokers: ["broker:9092"],
+      logger: quiet,
+      tuning: { connectionTimeout: 10_000, requestTimeout: undefined, reauthenticationThreshold: 5000 },
+    });
+    assert.equal(config.connectionTimeout, 10_000);
+    assert.equal(config.reauthenticationThreshold, 5000);
+    assert.ok(!("requestTimeout" in config));
+    assert.ok(!("authenticationTimeout" in config));
+    assert.ok(!("ssl" in config));
+    assert.ok(!("sasl" in config));
+    assert.deepEqual(config.retry, CLIENT_RETRY);
+  });
+
+  it("works without options, using KAFKA_BROKERS and the default logger", () => {
+    const saved = process.env.KAFKA_BROKERS;
+    process.env.KAFKA_BROKERS = "env:9092";
+    try {
+      const config = buildKafkaConfig("svc");
+      assert.equal(config.clientId, "svc");
+      assert.deepEqual(config.brokers, ["env:9092"]);
+      assert.ok(!("connectionTimeout" in config));
+    } finally {
+      if (saved === undefined) delete process.env.KAFKA_BROKERS;
+      else process.env.KAFKA_BROKERS = saved;
+    }
+  });
+
+  it("appends the clientIdSuffix to the trimmed clientId", () => {
+    const config = buildKafkaConfig(" svc ", { brokers: ["broker:9092"], logger: quiet, clientIdSuffix: ",ws_az=a" });
+    assert.equal(config.clientId, "svc,ws_az=a");
+    assert.equal(buildKafkaConfig("svc", { brokers: ["broker:9092"], logger: quiet }).clientId, "svc");
+  });
+
+  it("logs the brokers and clientId but never the sasl password", () => {
+    const entries: string[] = [];
+    buildKafkaConfig("svc", {
+      brokers: ["broker:9092"],
+      logger: { ...quiet, info: (m, c) => entries.push(m + JSON.stringify(c)) },
+      sasl: { mechanism: "plain", username: "u", password: "hunter2" },
+    });
+    assert.equal(entries.length, 1);
+    assert.match(entries[0], /broker:9092/);
+    assert.ok(!entries[0].includes("hunter2"));
   });
 });

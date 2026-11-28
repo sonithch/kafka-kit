@@ -4,21 +4,44 @@ import type { ClusterHealth, TopicConfig } from "./types.js";
 import { withTimeout } from "../shared/backoff.js";
 import { DEFAULT_HEALTH_CHECK_TIMEOUT_MS } from "../shared/defaults.js";
 import { KafkaConnectionError } from "../client/errors.js";
-import { ensureTopics } from "./ensure-topics.js";
+import { ensureTopics, type EnsureTopicsOptions } from "./ensure-topics.js";
+
+/** Options of {@link AdminClient}. */
+export interface AdminClientOptions extends EnsureTopicsOptions {
+  logger: Logger;
+  /** How long getClusterHealth() caches a healthy result, in ms. */
+  healthCheckTtlMs: number;
+  /** How long getClusterHealth() waits for the broker, in ms. Default 800. */
+  healthCheckTimeoutMs?: number | undefined;
+  /** Only used to name the brokers in connection errors. Default: unknown (a caller-supplied client). */
+  brokers?: readonly string[] | undefined;
+}
 
 /** Lazily connected kafkajs admin with topic setup and a cached health check. */
 export class AdminClient {
   private connectPromise: Promise<void> | null = null;
   private healthCache: { result: ClusterHealth; expiresAt: number } | null = null;
+  private readonly logger: Logger;
+  private readonly healthCheckTtlMs: number;
+  private readonly healthCheckTimeoutMs: number;
+  /** Only used to name the brokers in connection errors. */
+  private readonly brokers: readonly string[] | undefined;
+  private readonly topicOptions: EnsureTopicsOptions;
 
   constructor(
     private readonly admin: Admin,
-    private readonly logger: Logger,
-    private readonly healthCheckTtlMs: number,
-    private readonly healthCheckTimeoutMs: number = DEFAULT_HEALTH_CHECK_TIMEOUT_MS,
-    /** Only used to name the brokers in connection errors. */
-    private readonly brokers?: readonly string[]
-  ) {}
+    options: AdminClientOptions
+  ) {
+    this.logger = options.logger;
+    this.healthCheckTtlMs = options.healthCheckTtlMs;
+    this.healthCheckTimeoutMs = options.healthCheckTimeoutMs ?? DEFAULT_HEALTH_CHECK_TIMEOUT_MS;
+    this.brokers = options.brokers;
+    this.topicOptions = {
+      topicDefaults: options.topicDefaults,
+      canCreateTopics: options.canCreateTopics,
+      presetName: options.presetName,
+    };
+  }
 
   /**
    * Connect once; concurrent callers share the attempt, and a failed one is retried on the next call.
@@ -35,8 +58,10 @@ export class AdminClient {
 
   /**
    * See {@link ensureTopics}: creates missing topics and waits for their
-   * leaders, tolerating a concurrent creator.
+   * leaders, tolerating a concurrent creator. With `canCreateTopics: false`,
+   * only checks that they exist.
    *
+   * @throws {MissingTopicsError} With `canCreateTopics: false`, if any topic is missing.
    * @throws {Error} If `topics` is not an array, or on any creation failure other than TOPIC_ALREADY_EXISTS.
    */
   async ensureTopics(topics: (string | TopicConfig)[]): Promise<void> {
@@ -44,7 +69,7 @@ export class AdminClient {
       throw new Error("ensureTopics() requires an array of topic names or TopicConfig objects");
     }
     await this.connect();
-    await ensureTopics(this.admin, this.logger, topics);
+    await ensureTopics(this.admin, this.logger, topics, this.topicOptions);
   }
 
   /**

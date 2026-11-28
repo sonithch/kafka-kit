@@ -48,4 +48,23 @@ describe("getTopicConfig", () => {
       assert.throws(() => getTopicConfig("t"), /invalid replicationFactor/, bad);
     }
   });
+
+  it("puts preset defaults below overrides and env vars, above the built-in defaults", () => {
+    const presetDefaults = { partitions: 6, replicationFactor: 3 };
+    assert.deepEqual(getTopicConfig("t", undefined, presetDefaults), presetDefaults);
+    assert.deepEqual(getTopicConfig("t", {}, { partitions: 6 }), {
+      partitions: 6,
+      replicationFactor: DEFAULT_TOPIC_REPLICATION_FACTOR,
+    });
+    process.env.KAFKA_PARTITIONS = "4";
+    assert.deepEqual(getTopicConfig("t", undefined, presetDefaults), { partitions: 4, replicationFactor: 3 });
+    assert.deepEqual(getTopicConfig("t", { replicationFactor: 1 }, presetDefaults), {
+      partitions: 4,
+      replicationFactor: 1,
+    });
+  });
+
+  it("validates preset defaults like any other value", () => {
+    assert.throws(() => getTopicConfig("t", undefined, { partitions: 0 }), /invalid partitions 0 for topic 't'/);
+  });
 });

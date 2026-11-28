@@ -31,13 +31,12 @@ describe("KafkaConnectionError", () => {
 
 describe("initial connect failures name the brokers", () => {
   it("admin: ensureTopics() rejects with the broker list", async () => {
-    const admin = new AdminClient(
-      makeFakeRawAdmin({ failConnect: true }) as unknown as Admin,
-      recordingLogger(),
-      1000,
-      100,
-      BROKERS
-    );
+    const admin = new AdminClient(makeFakeRawAdmin({ failConnect: true }) as unknown as Admin, {
+      logger: recordingLogger(),
+      healthCheckTtlMs: 1000,
+      healthCheckTimeoutMs: 100,
+      brokers: BROKERS,
+    });
     await assert.rejects(
       () => admin.ensureTopics(["t"]),
       /admin could not connect to brokers kafka-1:9092, kafka-2:9092/
@@ -46,20 +45,23 @@ describe("initial connect failures name the brokers", () => {
 
   it("admin: the health-check warning names the brokers", async () => {
     const logger = recordingLogger();
-    const admin = new AdminClient(
-      makeFakeRawAdmin({ failConnect: true }) as unknown as Admin,
+    const admin = new AdminClient(makeFakeRawAdmin({ failConnect: true }) as unknown as Admin, {
       logger,
-      1000,
-      100,
-      BROKERS
-    );
+      healthCheckTtlMs: 1000,
+      healthCheckTimeoutMs: 100,
+      brokers: BROKERS,
+    });
     assert.equal((await admin.getClusterHealth()).isHealthy, false);
     assert.match(String(logger.entries.find((e) => e.level === "warn")?.context?.error), /kafka-1:9092, kafka-2:9092/);
   });
 
   it("consumer: start() rejects with the group and broker list", async () => {
     const fake = makeFakeKafka();
-    const consumer = new Consumer(fake.kafka, { groupId: "g", topic: "orders" }, undefined, recordingLogger(), BROKERS);
+    const consumer = new Consumer(
+      fake.kafka,
+      { groupId: "g", topic: "orders" },
+      { logger: recordingLogger(), brokers: BROKERS }
+    );
     fake.consumers[0].failConnect = true;
     const err = await consumer.start(async () => {}).catch((e: unknown) => e);
     assert.ok(err instanceof KafkaConnectionError);
@@ -68,7 +70,11 @@ describe("initial connect failures name the brokers", () => {
 
   it("consumer: a subscribe failure is not reported as a connection error", async () => {
     const fake = makeFakeKafka();
-    const consumer = new Consumer(fake.kafka, { groupId: "g", topic: "orders" }, undefined, recordingLogger(), BROKERS);
+    const consumer = new Consumer(
+      fake.kafka,
+      { groupId: "g", topic: "orders" },
+      { logger: recordingLogger(), brokers: BROKERS }
+    );
     fake.consumers[0].failSubscribe = true;
     const err = await consumer.start(async () => {}).catch((e: unknown) => e);
     assert.ok(!(err instanceof KafkaConnectionError));

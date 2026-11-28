@@ -9,12 +9,15 @@ const BROKER_ADDRESS = /^[^\s:/[\]]+:\d{1,5}$/;
  * fallback: a missing config should fail at startup, not as connection
  * retries on the first publish.
  *
- * @throws {Error} If neither is set, or an entry isn't `host:port`.
+ * Order: `configuredBrokers` > `KAFKA_BROKERS` > `fallbackBrokers` (a preset's list).
+ *
+ * @throws {Error} If none is set, or an entry isn't `host:port`.
  */
-export function getBrokerList(configuredBrokers?: string[]): string[] {
-  const fromOptions = clean(configuredBrokers ?? []);
-  const fromEnv = clean(process.env.KAFKA_BROKERS?.split(",") ?? []);
-  const brokers = fromOptions.length > 0 ? fromOptions : fromEnv;
+export function getBrokerList(configuredBrokers?: readonly string[], fallbackBrokers?: readonly string[]): string[] {
+  const brokers =
+    [configuredBrokers, process.env.KAFKA_BROKERS?.split(","), fallbackBrokers]
+      .map((list) => clean(list ?? []))
+      .find((list) => list.length > 0) ?? [];
 
   if (brokers.length === 0) {
     throw new Error(
@@ -29,7 +32,7 @@ export function getBrokerList(configuredBrokers?: string[]): string[] {
 }
 
 /** Trim entries and drop blanks. */
-function clean(entries: string[]): string[] {
+function clean(entries: readonly string[]): string[] {
   return entries.map((b) => b.trim()).filter(Boolean);
 }
 

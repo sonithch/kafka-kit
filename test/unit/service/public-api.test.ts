@@ -1,6 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import * as kafkaKit from "../../../src/index.js";
+import * as presets from "../../../src/presets/index.js";
+import * as msk from "../../../src/presets/msk/index.js";
+import * as otel from "../../../src/plugins/otel.js";
+import * as metrics from "../../../src/plugins/prometheus.js";
+import * as testing from "../../../src/testing/index.js";
 import { DeserializationError, KafkaService, NonRetryableError, isPoisonPill } from "../../../src/index.js";
 import { getTopicConfig } from "../../../src/admin/topic-config.js";
 
@@ -14,11 +19,30 @@ describe("kafka-kit package", () => {
       "DeserializationError",
       "KafkaConnectionError",
       "KafkaService",
+      "MissingTopicsError",
       "NonRetryableError",
       "isPoisonPill",
+      "memoryDedupStore",
       "registerCompressionCodec",
       "retryTopicName",
     ]);
+  });
+
+  it("exposes the expected runtime keys from each subpath entry", () => {
+    assert.deepEqual(Object.keys(presets).sort(), [
+      "aiven",
+      "azureEventHubs",
+      "confluentCloud",
+      "fromEnv",
+      "local",
+      "redpandaCloud",
+      "strimzi",
+      "warpstream",
+    ]);
+    assert.deepEqual(Object.keys(msk).sort(), ["mskEnvPresets", "mskIam", "mskScram"]);
+    assert.deepEqual(Object.keys(otel), ["otel"]);
+    assert.deepEqual(Object.keys(metrics), ["prometheus"]);
+    assert.deepEqual(Object.keys(testing), ["createMemoryBroker"]);
   });
 
   it("should configure partitions with sensible defaults and support overrides", () => {
@@ -94,6 +118,7 @@ describe("kafka-kit package", () => {
     assert.equal(typeof kafka.ensureTopics, "function");
     assert.equal(typeof kafka.getClusterHealth, "function");
     assert.equal(typeof kafka.disconnect, "function");
+    assert.equal(typeof kafka.probes, "function");
   });
 
   it("should support custom logger injection", () => {

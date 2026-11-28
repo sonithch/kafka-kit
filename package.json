@@ -1,7 +1,7 @@
 {
-  "name": "kafka-kit",
-  "version": "0.1.0",
-  "description": "High-level, resilient Kafka client for Node.js with connection pooling, idempotent publishing, and poison-pill DLQ isolation.",
+  "name": "kafka-kit-js",
+  "version": "0.2.0",
+  "description": "High-level, resilient Kafka client for Node.js with a shared idempotent producer, bounded retries, and poison-pill DLQ isolation.",
   "keywords": [
     "kafka",
     "kafkajs",
@@ -14,6 +14,14 @@
   ],
   "author": "Sonith",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sonithch/kafka-kit.git"
+  },
+  "homepage": "https://github.com/sonithch/kafka-kit#readme",
+  "bugs": {
+    "url": "https://github.com/sonithch/kafka-kit/issues"
+  },
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -43,20 +51,31 @@
   },
   "scripts": {
     "build": "tsup src/index.ts --format cjs,esm --dts --clean --minify --treeshake",
-    "test": "tsx --test test/*.test.ts",
+    "test": "tsx --test test/unit/*/*.test.ts",
+    "test:coverage": "mkdir -p coverage && tsx --test --experimental-test-coverage --test-coverage-include='src/**' --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/unit/*/*.test.ts",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build",
-    "test:integration": "tsx --test test/integration/*.test.ts"
+    "test:integration": "tsx --test test/integration/*.test.ts",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm test"
   },
   "dependencies": {
     "kafkajs": "^2.2.4",
     "kafkajs-snappy": "^1.1.0"
   },
   "devDependencies": {
+    "@eslint/js": "9.39.5",
     "@types/node": "^20.11.0",
+    "eslint": "9.39.5",
+    "eslint-config-prettier": "10.1.9",
+    "globals": "17.14.0",
+    "prettier": "3.10.1",
     "tsup": "^8.5.1",
     "tsx": "^4.7.1",
-    "typescript": "^5.4.5"
+    "typescript": "^5.4.5",
+    "typescript-eslint": "8.74.0"
   },
   "overrides": {
     "tsup": {

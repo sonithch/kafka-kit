@@ -30,6 +30,8 @@ export interface FakeRawConsumer {
   subscribeCalls: unknown[];
   failDisconnect?: boolean;
   failSubscribe?: boolean;
+  /** Thrown by heartbeat(), e.g. a rebalance error. */
+  failHeartbeatWith?: Error;
   /** Called on disconnect, e.g. to record shutdown order. */
   onDisconnect?: () => void;
   events: { CRASH: string; GROUP_JOIN: string };
@@ -45,18 +47,18 @@ export interface FakeRawAdmin {
   connect: () => Promise<void>;
   disconnect: () => Promise<void>;
   listTopics: () => Promise<string[]>;
-  createTopics: (args: { topics: Array<{ topic: string }> }) => Promise<void>;
+  createTopics: (args: { topics: { topic: string }[] }) => Promise<void>;
   describeCluster: () => Promise<{ brokers: unknown[] }>;
-  fetchTopicOffsets: (topic: string) => Promise<Array<{ partition: number; offset: string }>>;
+  fetchTopicOffsets: (topic: string) => Promise<{ partition: number; offset: string }[]>;
   /** Number of fetchTopicOffsets calls that fail with a "not ready" error first. */
   unknownTopicResponses: number;
   existingTopics: string[];
-  createdTopics: Array<{ topic: string }>;
+  createdTopics: { topic: string }[];
   clusterBrokers: unknown[];
   describeClusterCalls: number;
   failConnect?: boolean;
   failDescribeCluster?: boolean;
-  failCreateTopicsWith?: unknown;
+  failCreateTopicsWith?: Error;
 }
 
 export function makeFakeRawProducer(): FakeRawProducer {
@@ -82,7 +84,7 @@ export function makeFakeRawProducer(): FakeRawProducer {
 
 export function makeFakeRawConsumer(): FakeRawConsumer {
   let eachMessage: EachMessageFn = async () => {};
-  const listeners: Record<string, Array<(e: { payload: Record<string, unknown> }) => void>> = {};
+  const listeners: Partial<Record<string, ((e: { payload: Record<string, unknown> }) => void)[]>> = {};
   const consumer: FakeRawConsumer = {
     heartbeatCalls: 0,
     disconnectCalls: 0,
@@ -93,7 +95,11 @@ export function makeFakeRawConsumer(): FakeRawConsumer {
     on: (event, listener) => {
       (listeners[event] ??= []).push(listener);
     },
-    emit: (event, payload) => listeners[event]?.forEach((l) => l({ payload })),
+    emit: (event, payload) => {
+      listeners[event]?.forEach((l) => {
+        l({ payload });
+      });
+    },
     connect: async () => {
       consumer.connectCalls++;
       if (consumer.failConnect) throw new Error("consumer connect failed");
@@ -117,6 +123,7 @@ export function makeFakeRawConsumer(): FakeRawConsumer {
         partition,
         heartbeat: async () => {
           consumer.heartbeatCalls++;
+          if (consumer.failHeartbeatWith) throw consumer.failHeartbeatWith;
         },
         pause: () => () => {},
       }),
@@ -212,5 +219,13 @@ export function fakeAggregateMixedError(): Error {
   return Object.assign(new Error("mixed failure"), {
     name: "KafkaJSCreateTopicError",
     errors: [{ type: "TOPIC_ALREADY_EXISTS" }, { type: "INVALID_REPLICATION_FACTOR" }],
+  });
+}
+
+/** Shaped like kafkajs's error from heartbeat() while the group rebalances. */
+export function fakeRebalanceError(): Error {
+  return Object.assign(new Error("The group is rebalancing, so a rejoin is needed"), {
+    type: "REBALANCE_IN_PROGRESS",
+    name: "KafkaJSProtocolError",
   });
 }

@@ -2,15 +2,8 @@
 // `docker compose up -d --wait`, then run `npm run test:integration`.
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import type { Kafka, KafkaMessage } from "kafkajs";
-import {
-  KafkaService,
-  NonRetryableError,
-  CompressionTypes,
-  createKafkaClient,
-  retryTopicName,
-  type Logger,
-} from "../../src/index.js";
+import { Kafka, logLevel, type KafkaMessage } from "kafkajs";
+import { KafkaService, NonRetryableError, CompressionTypes, type Logger } from "../../src/index.js";
 
 const BROKERS = (process.env.KAFKA_BROKERS ?? "localhost:9092").split(",");
 const RUN = `it${Date.now()}`;
@@ -23,8 +16,8 @@ function name(suffix: string): string {
   return `${RUN}.${suffix}`;
 }
 
-function newService(): KafkaService {
-  return new KafkaService({ clientId: RUN, brokers: BROKERS, logger: quiet });
+function newService(defaultCompression?: CompressionTypes): KafkaService {
+  return new KafkaService({ clientId: RUN, brokers: BROKERS, logger: quiet, defaultCompression });
 }
 
 async function waitFor(check: () => boolean, timeoutMs = 20_000, label = "condition"): Promise<void> {
@@ -35,7 +28,7 @@ async function waitFor(check: () => boolean, timeoutMs = 20_000, label = "condit
   }
 }
 
-const collectors: Array<() => Promise<void>> = [];
+const collectors: (() => Promise<void>)[] = [];
 
 /** Read raw messages from a topic with a plain kafkajs consumer (DLQ payloads may not be JSON). */
 async function collect(kafka: Kafka, topic: string) {
@@ -55,7 +48,7 @@ function header(m: KafkaMessage, key: string): string | undefined {
 
 describe("kafka-kit against a real broker", { timeout: 120_000 }, () => {
   const kafka = newService();
-  const raw = createKafkaClient(RUN, { brokers: BROKERS, logger: quiet });
+  const raw = new Kafka({ clientId: RUN, brokers: BROKERS, logLevel: logLevel.NOTHING });
 
   before(async () => {
     const health = await kafka.getClusterHealth();
@@ -76,20 +69,20 @@ describe("kafka-kit against a real broker", { timeout: 120_000 }, () => {
     await admin.connect();
     const meta = await admin.fetchTopicMetadata({ topics: [name("ensure")] });
     await admin.disconnect();
-    assert.equal(meta.topics[0]!.partitions.length, 3);
+    assert.equal(meta.topics[0].partitions.length, 3);
   });
 
   it("round-trips JSON, keys, headers and per-key ordering across partitions", async () => {
     const topic = name("orders");
     await kafka.ensureTopics([{ topic, partitions: 3 }]);
 
-    const seen: Array<{ key: string; seq: number; requestId?: string }> = [];
+    const seen: { key: string; seq: number; requestId?: string }[] = [];
     await kafka.consume<{ seq: number }>({
       groupId: name("orders.g"),
       topic,
       fromBeginning: true,
       handler: async (payload, msg) => {
-        seen.push({ key: msg.key!.toString(), seq: payload.seq, requestId: header(msg, "x-request-id") });
+        seen.push({ key: msg.key!, seq: payload.seq, requestId: msg.headers["x-request-id"] });
       },
     });
 
@@ -120,12 +113,18 @@ describe("kafka-kit against a real broker", { timeout: 120_000 }, () => {
       handler: async (payload) => void values.push(payload),
     });
 
-    await kafka.publish({ topic, messages: [{ key: "k", value: { v: 1 } }, { key: "k", value: null }] });
+    await kafka.publish({
+      topic,
+      messages: [
+        { key: "k", value: { v: 1 } },
+        { key: "k", value: null },
+      ],
+    });
     await waitFor(() => values.length === 2, 20_000, "tombstone");
     assert.deepEqual(values, [{ v: 1 }, null]);
   });
 
-  it("works with GZIP and the default Snappy compression", async () => {
+  it("works uncompressed (the default), with GZIP and with opt-in Snappy", async () => {
     const topic = name("compression");
     await kafka.ensureTopics([{ topic, partitions: 1 }]);
     const values: number[] = [];
@@ -136,10 +135,17 @@ describe("kafka-kit against a real broker", { timeout: 120_000 }, () => {
       handler: async (p) => void values.push(p.n),
     });
 
-    await kafka.publish({ topic, messages: [{ value: { n: 1 } }] });
-    await kafka.publish({ topic, messages: [{ value: { n: 2 } }], compression: CompressionTypes.GZIP });
-    await waitFor(() => values.length === 2, 20_000, "compressed messages");
-    assert.deepEqual(values, [1, 2]);
+    const gzip = newService(CompressionTypes.GZIP);
+    const snappy = newService(CompressionTypes.Snappy);
+    try {
+      await kafka.publish({ topic, messages: [{ value: { n: 1 } }] });
+      await gzip.publish({ topic, messages: [{ value: { n: 2 } }] });
+      await snappy.publish({ topic, messages: [{ value: { n: 3 } }] });
+    } finally {
+      await Promise.all([gzip.disconnect(), snappy.disconnect()]);
+    }
+    await waitFor(() => values.length === 3, 20_000, "compressed messages");
+    assert.deepEqual(values, [1, 2, 3]);
   });
 
   it("routes poison pills to the DLQ and keeps consuming", async () => {
@@ -167,7 +173,7 @@ describe("kafka-kit against a real broker", { timeout: 120_000 }, () => {
       topic,
       messages: [
         { key: "1", value: { id: "ok-1" } },
-        { key: "2", value: "{not json", headers: { "x-request-id": "r2" } },
+        { key: "2", value: Buffer.from("{not json"), headers: { "x-request-id": "r2" } },
         { key: "3", value: { id: "bad-shape" } },
         { key: "4", value: { id: "ok-2" } },
       ],
@@ -178,11 +184,11 @@ describe("kafka-kit against a real broker", { timeout: 120_000 }, () => {
 
     assert.deepEqual(handled, ["ok-1", "ok-2"]);
     const [syntax, nonRetryable] = dlqReader.messages;
-    assert.equal(syntax!.value!.toString(), "{not json");
-    assert.equal(header(syntax!, "x-request-id"), "r2");
-    assert.equal(header(syntax!, "x-origin-topic"), topic);
-    assert.match(header(syntax!, "x-exception-message")!, /SyntaxError/);
-    assert.match(header(nonRetryable!, "x-exception-message")!, /missing amount/);
+    assert.equal(syntax.value!.toString(), "{not json");
+    assert.equal(header(syntax, "x-request-id"), "r2");
+    assert.equal(header(syntax, "x-origin-topic"), topic);
+    assert.match(header(syntax, "x-exception-message")!, /DeserializationError/);
+    assert.match(header(nonRetryable, "x-exception-message")!, /missing amount/);
   });
 
   it("retries a transient failure in place and then succeeds", async () => {
@@ -210,12 +216,8 @@ describe("kafka-kit against a real broker", { timeout: 120_000 }, () => {
     const topic = name("shipping");
     const dlq = name("shipping.dlq");
     const delays = [1_000, 2_000];
-    await kafka.ensureTopics([
-      { topic, partitions: 1 },
-      { topic: retryTopicName(topic, 1), partitions: 1 },
-      { topic: retryTopicName(topic, 2), partitions: 1 },
-      { topic: dlq, partitions: 1 },
-    ]);
+    // consume() creates the retry topics and the DLQ itself.
+    await kafka.ensureTopics([{ topic, partitions: 1 }]);
 
     const attemptsAt: number[] = [];
     await kafka.consume({
@@ -238,13 +240,13 @@ describe("kafka-kit against a real broker", { timeout: 120_000 }, () => {
 
     // 2 in-place attempts on each of 3 stages.
     assert.equal(attemptsAt.length, 6);
-    const stage1Start = attemptsAt[2]! - attemptsAt[1]!;
-    const stage2Start = attemptsAt[4]! - attemptsAt[3]!;
+    const stage1Start = attemptsAt[2] - attemptsAt[1];
+    const stage2Start = attemptsAt[4] - attemptsAt[3];
     assert.ok(stage1Start >= 900, `retry.1 waited ${stage1Start}ms`);
     assert.ok(stage2Start >= 1_900, `retry.2 waited ${stage2Start}ms`);
     assert.ok(Date.now() - publishedAt >= 3_000);
 
-    const m = dlqReader.messages[0]!;
+    const m = dlqReader.messages[0];
     assert.equal(header(m, "x-retry-count"), "2");
     assert.equal(header(m, "x-origin-topic"), topic);
     assert.equal(m.key!.toString(), "s1");
@@ -261,7 +263,7 @@ describe("kafka-kit against a real broker", { timeout: 120_000 }, () => {
 
     const admin = raw.admin();
     await admin.connect();
-    const state = async () => (await admin.describeGroups([groupId])).groups[0]!.state;
+    const state = async () => (await admin.describeGroups([groupId])).groups[0].state;
     const deadline = Date.now() + 20_000;
     while ((await state()) !== "Stable" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
     assert.equal(await state(), "Stable");

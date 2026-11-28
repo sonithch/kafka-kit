@@ -87,6 +87,99 @@ describe("Consumer dedup", () => {
     assert.deepEqual(calls, ["claim g:e1 45000", "complete g:e1 1000"]);
   });
 
+  it("makes the lease cover the session timeout plus every in-place retry backoff", async () => {
+    const { store, calls } = spyStore();
+    const { fake } = await consumeWith({
+      retry: { attempts: 4, backoffMs: 100 },
+      dedup: { store },
+      handler: async () => {},
+    });
+    await fake.consumers[0].deliver({ message: withId("e1") });
+    // 100 + 200 + 400 ms of backoff between the 4 attempts; jitter only shortens it.
+    assert.equal(calls[0], `claim g:e1 ${DEFAULT_SESSION_TIMEOUT_MS + 700}`);
+  });
+
+  it("uses the default retry attempts and backoff for the lease when the policy omits them", async () => {
+    const { store, calls } = spyStore();
+    const { fake } = await consumeWith({ retry: {}, dedup: { store }, handler: async () => {} });
+    await fake.consumers[0].deliver({ message: withId("e1") });
+    // 3 attempts: 200 + 400 ms of backoff.
+    assert.equal(calls[0], `claim g:e1 ${DEFAULT_SESSION_TIMEOUT_MS + 600}`);
+  });
+
+  it("does not commit a message whose key another delivery holds, and logs no payload", async () => {
+    const store: DedupStore = {
+      claim: () => Promise.resolve("in-flight"),
+      complete: () => Promise.resolve(),
+      release: () => Promise.resolve(),
+    };
+    let handled = 0;
+    const { fake, logger, results } = await consumeWith({
+      dedup: { store },
+      handler: async () => {
+        handled++;
+      },
+    });
+    await assert.rejects(fake.consumers[0].deliver({ message: withId("e1") }), (err: Error) => {
+      assert.equal(err.name, "DedupInFlightError");
+      assert.match(err.message, /in-flight/);
+      assert.match(err.message, /group 'g'/);
+      assert.match(err.message, /topic 'orders'/);
+      return true;
+    });
+    assert.equal(handled, 0);
+    assert.equal(results[0].outcome, "redelivered");
+    assert.equal(fake.producer.sendCalls.length, 0, "not forwarded to the DLQ");
+    const entry = logger.entries.find((e) => e.level === "warn");
+    assert.ok(entry, "logs the in-flight claim at warn");
+    assert.deepEqual(entry.context, { topic: "orders", partition: 0, offset: "7", groupId: "g" });
+  });
+
+  it("redelivers a message a rebalanced-away delivery still holds, then processes it once that delivery fails", async () => {
+    // Consumers A and B of one group share a store; a rebalance moved the partition from A to B.
+    const store = memoryDedupStore();
+    let failA: (() => void) | undefined;
+    const aFails = new Promise<void>((resolve) => {
+      failA = resolve;
+    });
+    let aStarted: (() => void) | undefined;
+    const aInHandler = new Promise<void>((resolve) => {
+      aStarted = resolve;
+    });
+    const a = await consumeWith({
+      dlqTopic: false,
+      dedup: { store },
+      handler: async () => {
+        aStarted?.();
+        await aFails;
+        throw new Error("lost the partition mid-handler");
+      },
+    });
+    let handledByB = 0;
+    const b = await consumeWith({
+      dlqTopic: false,
+      dedup: { store },
+      handler: async () => {
+        handledByB++;
+      },
+    });
+
+    const aDelivery = a.fake.consumers[0].deliver({ message: withId("e1") });
+    await aInHandler;
+
+    // B sees the claim A still holds: it must not commit the message.
+    await assert.rejects(b.fake.consumers[0].deliver({ message: withId("e1") }), /in-flight/);
+    assert.equal(handledByB, 0);
+    assert.equal(b.results[0].outcome, "redelivered");
+
+    // A fails and releases its claim; kafkajs redelivers to B, which now processes it.
+    failA?.();
+    await assert.rejects(aDelivery, /lost the partition/);
+    await b.fake.consumers[0].deliver({ message: withId("e1") });
+    assert.equal(handledByB, 1);
+    assert.equal(b.results[1].outcome, "processed");
+  });
+
   it("does not dedup a message without an event id", async () => {
     const { store, calls } = spyStore();
     let handled = 0;

@@ -17,9 +17,9 @@ export function fail(preset: string, detail: string, cause?: unknown): never {
   throw new Error(`kafka-kit: ${preset}() ${detail}`, cause === undefined ? undefined : { cause });
 }
 
-/** Return `options`, or throw if a JavaScript caller passed none. */
-export function requireOptions<T extends object>(preset: string, options: T | undefined): T {
-  if (typeof options !== "object") fail(preset, "requires an options object");
+/** Return `options`, or throw if a JavaScript caller passed none (or `null`). */
+export function requireOptions<T extends object>(preset: string, options: T | null | undefined): T {
+  if (typeof options !== "object" || options === null) fail(preset, "requires an options object");
   return options;
 }
 

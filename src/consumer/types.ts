@@ -1,10 +1,19 @@
+import type { KafkaMessage } from "kafkajs";
+
 /** Metadata of a consumed message, with key and headers decoded to strings. */
 export interface ConsumedMessage {
+  /** UTF-8 decoded key; null when the message has none. */
   key: string | null;
+  /** Header values decoded to UTF-8 strings; an array value is joined with ",". */
   headers: Record<string, string>;
   offset: string;
   /** Epoch ms, as a string (kafkajs's format). */
   timestamp: string;
+  /**
+   * The kafkajs message as received (the 0.1 handler's second argument), for
+   * the raw `value` bytes, a binary key or Buffer header values.
+   */
+  readonly raw: KafkaMessage;
 }
 
 /** Per-message context passed to a ConsumerHandler alongside the payload. */
@@ -58,12 +67,26 @@ export interface ConsumerRetryPolicy {
 }
 
 /**
+ * Result of {@link DedupStore.claim}:
+ * - `acquired`: the key was free and is now claimed by this delivery; the handler runs.
+ * - `completed`: the key was already processed; the message is a duplicate and is committed.
+ * - `in-flight`: another delivery holds the claim and may still fail; the
+ *   message is not committed, so kafkajs redelivers it later.
+ */
+export type DedupClaim = "acquired" | "completed" | "in-flight";
+
+/**
  * Storage for consumer dedup (see {@link DedupOptions}). Keys are
- * `${groupId}:${eventId}`. A Redis store maps to `SET NX PX`, `SET PX` and `DEL`.
+ * `${groupId}:${eventId}`. A Redis store maps to `SET NX PX` (plus a `GET`
+ * when the `SET` fails, to tell a completed key from a claimed one), `SET PX` and `DEL`.
  */
 export interface DedupStore {
-  /** Reserve `key` for `leaseMs` ms. Resolves false if the key is already claimed or completed. */
-  claim(key: string, leaseMs: number): Promise<boolean>;
+  /**
+   * Claim `key` for `leaseMs` ms if it is free. Resolves `completed` if the
+   * key was completed, `in-flight` if another claim holds it, else `acquired`.
+   * See {@link DedupClaim}.
+   */
+  claim(key: string, leaseMs: number): Promise<DedupClaim>;
   /** Mark `key` as done and keep it for `ttlMs` ms. */
   complete(key: string, ttlMs: number): Promise<void>;
   /** Drop a claim after a failure, so a retry or redelivery can run. */
@@ -72,8 +95,10 @@ export interface DedupStore {
 
 /**
  * Skip messages this group has already processed, by event id. The claim
- * is a lease (the session timeout), so a crash mid-handler does not lose
- * the redelivered message.
+ * is a lease of the session timeout plus the longest in-place retry backoff
+ * of `retry` (un-jittered), so a crash mid-handler does not lose the
+ * redelivered message. While another delivery holds the claim, the message
+ * is not committed and kafkajs redelivers it.
  */
 export interface DedupOptions {
   /** Where claims and completed keys are kept. */

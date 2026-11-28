@@ -28,6 +28,13 @@ describe("kafka-kit package", () => {
     ]);
   });
 
+  it("exports the DedupClaim type and ConsumedMessage.raw (type-only, checked by tsc)", () => {
+    const claims: kafkaKit.DedupClaim[] = ["acquired", "completed", "in-flight"];
+    const rawOf = (m: kafkaKit.ConsumedMessage) => m.raw.value;
+    assert.equal(claims.length, 3);
+    assert.equal(typeof rawOf, "function");
+  });
+
   it("exposes the expected runtime keys from each subpath entry", () => {
     assert.deepEqual(Object.keys(presets).sort(), [
       "aiven",

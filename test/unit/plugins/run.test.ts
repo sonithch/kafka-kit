@@ -234,3 +234,27 @@ describe("composeDelivery", () => {
     assert.match(logger.entries[0]?.message ?? "", /did not call next/);
   });
 });
+
+describe("composeDelivery with a plugin that does not await next()", () => {
+  it("raises no unhandledRejection and still returns the core failure", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const plugin: KafkaKitPlugin = {
+        name: "fire-and-forget",
+        wrapDelivery: async (_event, next) => {
+          void next();
+          await new Promise((r) => setTimeout(r, 20));
+        },
+      };
+      const core = () => Promise.reject(new Error("handler failed"));
+      await assert.rejects(composeDelivery([plugin], deliveryEvent, core, recordingLogger()), /handler failed/);
+      // unhandledRejection fires after the microtask queue drains.
+      await new Promise((r) => setTimeout(r, 10));
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+  });
+});

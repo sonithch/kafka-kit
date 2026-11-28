@@ -6,11 +6,11 @@ import type { ConsumerEvent, KafkaKitPlugin } from "../plugins/types.js";
 import { emitSafe } from "../plugins/run.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { DEFAULT_SESSION_TIMEOUT_MS } from "../shared/defaults.js";
-import { hasNonBlankOption } from "../shared/validate.js";
+import { hasNonBlankOption, rejectRemovedOption } from "../shared/validate.js";
 import { KafkaConnectionError } from "../client/errors.js";
 import type { ConsumerHandler, ConsumerOptions } from "./types.js";
 import { isPoisonPill as defaultIsPoisonPill } from "./errors.js";
-import { retryTopicName } from "./retry.js";
+import { maxInPlaceBackoffMs, retryTopicName } from "./retry.js";
 import { resolveDlqTopic } from "./dlq-topic.js";
 import { CrashRecovery, type RecoveryEvent } from "./crash-recovery.js";
 import { handleMessage, type MessageHandlerDeps } from "./message-handler.js";
@@ -74,7 +74,10 @@ export class Consumer {
   /** Lifecycle hooks: delivery hooks and consumer events. */
   private readonly plugins: readonly KafkaKitPlugin[];
 
-  /** @throws {Error} If `groupId` or `topic` is empty, or `dlqTopic` is a blank string. */
+  /**
+   * @throws {Error} If `groupId` or `topic` is empty, or `dlqTopic` is a blank string.
+   * @throws {Error} If a JavaScript caller passes `allowAutoTopicCreation` (removed in 0.2.0).
+   */
   constructor(
     kafka: Kafka,
     private readonly options: ConsumerOptions,
@@ -86,6 +89,12 @@ export class Consumer {
     if (!hasNonBlankOption(options, "topic")) {
       throw new Error("Consumer requires a non-empty 'topic'");
     }
+    rejectRemovedOption(
+      options,
+      "allowAutoTopicCreation",
+      `the consumer of group '${options.groupId}'`,
+      "topics are never auto-created; create them with ensureTopics()"
+    );
 
     const dlqTopic = resolveDlqTopic(options);
     this.logger = deps.logger ?? defaultLogger;
@@ -93,12 +102,13 @@ export class Consumer {
     this.plugins = deps.plugins ?? [];
 
     const tuning = pickDefined(deps.tuning ?? {});
+    const sessionTimeout = options.sessionTimeout ?? tuning.sessionTimeout ?? DEFAULT_SESSION_TIMEOUT_MS;
     const make = (stage: number) =>
       kafka.consumer({
         ...tuning,
         groupId: groupIdOf(options, stage),
         allowAutoTopicCreation: false,
-        sessionTimeout: options.sessionTimeout ?? tuning.sessionTimeout ?? DEFAULT_SESSION_TIMEOUT_MS,
+        sessionTimeout,
       });
 
     // Each retry stage gets its own group, so waiting for a delayed message
@@ -122,7 +132,8 @@ export class Consumer {
       dlqTopic,
       retryDelaysMs: delays,
       plugins: this.plugins,
-      dedupLeaseMs: options.sessionTimeout ?? tuning.sessionTimeout ?? DEFAULT_SESSION_TIMEOUT_MS,
+      // Longer than one delivery can hold the claim: a session without heartbeats plus every in-place backoff.
+      dedupLeaseMs: sessionTimeout + maxInPlaceBackoffMs(options.retry),
     };
   }
 

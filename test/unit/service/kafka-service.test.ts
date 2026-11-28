@@ -22,6 +22,22 @@ function makeService(
   return { fake, service };
 }
 
+describe("KafkaService removed 0.1 options", () => {
+  it("rejects allowAutoTopicCreation from a JavaScript caller instead of ignoring it", () => {
+    const fake = makeFakeKafka();
+    const options = { clientId: "svc", kafka: fake.kafka, allowAutoTopicCreation: true };
+    assert.throws(() => new KafkaService(options), /'allowAutoTopicCreation' was removed in 0\.2\.0/);
+  });
+
+  it("rejects allowAutoTopicCreation in consume() before it touches the broker", async () => {
+    const { fake, service } = makeService();
+    const options = { groupId: "g", topic: "orders", handler: async () => {}, allowAutoTopicCreation: false };
+    await assert.rejects(service.consume(options), /'allowAutoTopicCreation' was removed in 0\.2\.0/);
+    assert.equal(fake.admin.createdTopics.length, 0);
+    assert.equal(fake.consumers.length, 0);
+  });
+});
+
 describe("KafkaService", () => {
   it("publishes via the underlying producer", async () => {
     const { fake, service } = makeService();
@@ -53,7 +69,7 @@ describe("KafkaService", () => {
       consumer: () => ({
         connect: async () => {},
         events: {},
-        on: () => {},
+        on: () => () => {},
         subscribe: async () => {
           throw new Error("subscribe failed");
         },
@@ -269,17 +285,16 @@ describe("KafkaService", () => {
 
     await service.publish({ topic: "greetings", messages: [{ key: "k1", value: "hello", headers: { h: "v" } }] });
     const sent = (fake.producer.sendCalls[0] as { messages: { value: string }[] }).messages[0];
-    await fake.consumers[0].deliver({
-      message: {
-        value: Buffer.from(sent.value),
-        key: Buffer.from("k1"),
-        headers: { h: Buffer.from("v") },
-        offset: "5",
-        timestamp: "1000",
-      },
-    });
+    const raw = {
+      value: Buffer.from(sent.value),
+      key: Buffer.from("k1"),
+      headers: { h: Buffer.from("v") },
+      offset: "5",
+      timestamp: "1000",
+    };
+    await fake.consumers[0].deliver({ message: raw });
 
     assert.equal(received, "hello");
-    assert.deepEqual(meta, { key: "k1", headers: { h: "v" }, offset: "5", timestamp: "1000" });
+    assert.deepEqual(meta, { key: "k1", headers: { h: "v" }, offset: "5", timestamp: "1000", raw });
   });
 });

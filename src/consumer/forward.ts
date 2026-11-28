@@ -33,6 +33,8 @@ export interface ForwardParams {
   headers?: Record<string, string> | undefined;
   /** Log message; defaults to the poison-pill one. */
   reason?: string | undefined;
+  /** Aborted when the consumer stops: ends the backoff early and sends no more attempts. Default: none. */
+  signal?: AbortSignal | undefined;
 }
 
 /**
@@ -47,6 +49,8 @@ export interface ForwardParams {
  * @throws {Error} If every attempt fails. Callers must not swallow that,
  *   since returning normally here is what commits the offset in kafkajs.
  * @throws heartbeat()'s error if the group rebalances between attempts.
+ * @throws `signal.reason` as soon as `signal` aborts during a backoff, so the
+ *   offset stays uncommitted and the message is redelivered after a restart.
  */
 export async function forwardFailedMessage(params: ForwardParams): Promise<void> {
   const { producer, kind, destination, sourceTopic, partition, message, error, logger } = params;
@@ -108,7 +112,7 @@ export async function forwardFailedMessage(params: ForwardParams): Promise<void>
       });
       if (attempt < maxAttempts) {
         const delayMs = baseDelayMs * attempt;
-        await sleep(jitter ? withJitter(delayMs) : delayMs);
+        await sleep(jitter ? withJitter(delayMs) : delayMs, params.signal);
         await params.heartbeat?.();
       }
     }

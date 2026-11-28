@@ -15,6 +15,18 @@ const PASSWORD = "aiven-pass-W2";
 const BOOTSTRAP = "kafka-abc.aivencloud.com:12345";
 
 describe("aiven()", () => {
+  it("rejects null with the named options error, not a TypeError", () => {
+    // @ts-expect-error verifying the runtime check for JavaScript callers
+    assert.throws(
+      () => aiven(null),
+      (err: unknown) => {
+        assert.ok(!(err instanceof TypeError), "not a TypeError");
+        assert.match(String(err), /aiven\(\) requires an options object/);
+        return true;
+      }
+    );
+  });
+
   it("builds mTLS from PEM strings with a 10 s connect timeout and no warnings for a long-lived cert", () => {
     assert.deepEqual(aiven({ bootstrap: BOOTSTRAP, ca: LONG_CERT, cert: LONG_CERT, key: KEY }), {
       name: "aiven",

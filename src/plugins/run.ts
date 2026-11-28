@@ -94,11 +94,19 @@ function wrapLayer(
   return async () => {
     let run: Promise<void> | undefined;
     let innerFailure: { error: unknown } | undefined;
-    const next = (): Promise<void> =>
-      (run ??= inner().catch((error: unknown) => {
-        innerFailure = { error };
-        throw error;
-      }));
+    const next = (): Promise<void> => {
+      if (!run) {
+        run = inner().catch((error: unknown) => {
+          innerFailure = { error };
+          throw error;
+        });
+        // A plugin may call next() without awaiting it. The failure still
+        // reaches the caller through `run` below; this only keeps Node from
+        // reporting it as an unhandled rejection in the meantime.
+        void run.catch(() => undefined);
+      }
+      return run;
+    };
 
     try {
       await wrap.call(plugin, event, next);

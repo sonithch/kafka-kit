@@ -1,7 +1,7 @@
 import type { Kafka } from "kafkajs";
 import { createLogger, type Logger } from "../shared/logger.js";
 import { DEFAULT_HEALTH_CHECK_TIMEOUT_MS, DEFAULT_HEALTH_CHECK_TTL_MS } from "../shared/defaults.js";
-import { hasNonBlankOption } from "../shared/validate.js";
+import { hasNonBlankOption, rejectRemovedOption } from "../shared/validate.js";
 import { createKafkaClient } from "../client/create-client.js";
 import { resolveConfig, type ResolvedConfig } from "../connection/resolve.js";
 import type { KafkaKitPlugin } from "../plugins/types.js";
@@ -23,6 +23,8 @@ export class KafkaService {
   private readonly producer: Producer;
   private readonly admin: AdminClient;
   private readonly consumers: Consumer[] = [];
+  /** Consumers whose consume() has not finished yet; disconnect() stops them too. */
+  private readonly starting = new Set<Consumer>();
   private readonly logger: Logger;
   /** Resolved broker list, used to name brokers in connection errors; undefined with a caller-supplied `kafka`. */
   private readonly brokers: readonly string[] | undefined;
@@ -35,6 +37,7 @@ export class KafkaService {
    * and logs each preset warning once, at warn.
    *
    * @throws {Error} If `clientId` is empty, or no valid brokers are configured.
+   * @throws {Error} If a JavaScript caller passes `allowAutoTopicCreation` (removed in 0.2.0).
    * @throws {Error} Naming the preset: `defaultCompression` not in its codecs,
    *   `idempotent: true` on a cluster without idempotence, or an invalid `clientIdSuffix`.
    */
@@ -42,6 +45,12 @@ export class KafkaService {
     if (!hasNonBlankOption(options, "clientId")) {
       throw new Error("KafkaService requires a non-empty 'clientId'");
     }
+    rejectRemovedOption(
+      options,
+      "allowAutoTopicCreation",
+      `KafkaService '${options.clientId}'`,
+      "topics are never auto-created; create them with ensureTopics()"
+    );
 
     this.logger = options.logger ?? createLogger("kafka-kit");
     this.config = resolveConfig(options);
@@ -93,11 +102,14 @@ export class KafkaService {
    * cannot create topics, it only checks that they exist, before any
    * consumer connects. The consumer is
    * only registered once `start()` succeeds; a failed start is logged and
-   * rethrown without leaving an orphaned consumer behind.
+   * rethrown without leaving an orphaned consumer behind. If {@link disconnect}
+   * runs before `start()` finishes, it stops the consumer, the late start
+   * stops it again, and consume() rejects.
    *
    * @throws {Error} If `handler` is not a function, or the options are invalid (see {@link Consumer}).
    * @throws {MissingTopicsError} If the preset cannot create topics and a retry topic or the DLQ is missing.
    * @throws Rethrows any error from topic creation or {@link Consumer.start}.
+   * @throws {Error} If {@link disconnect} ran before the consumer finished starting; names the group.
    */
   async consume<T>(options: ConsumeOptions<T>): Promise<Consumer> {
     // Checked before creating topics, so a bad call never touches the broker.
@@ -112,6 +124,9 @@ export class KafkaService {
       plugins: this.plugins,
     });
     const dlqTopic = resolveDlqTopic(options);
+    this.starting.add(consumer);
+    // disconnect() removes the consumer from `starting` once it stopped it.
+    const disconnected = () => !this.starting.has(consumer);
 
     try {
       const ownTopics = [
@@ -119,8 +134,15 @@ export class KafkaService {
         ...(dlqTopic ? [dlqTopic] : []),
       ];
       if (ownTopics.length > 0) await this.admin.ensureTopics(ownTopics);
+      if (disconnected()) throw new DisconnectedWhileStartingError(options.groupId);
       await consumer.start(options.handler);
+      if (disconnected()) {
+        // stop() ran during start(); stop what start() connected after it.
+        await consumer.stop();
+        throw new DisconnectedWhileStartingError(options.groupId);
+      }
     } catch (err) {
+      this.starting.delete(consumer);
       this.logger.error("Failed to start Kafka consumer", {
         topic: options.topic,
         groupId: options.groupId,
@@ -129,6 +151,7 @@ export class KafkaService {
       throw err;
     }
 
+    this.starting.delete(consumer);
     this.consumers.push(consumer);
     return consumer;
   }
@@ -168,14 +191,17 @@ export class KafkaService {
   }
 
   /**
-   * Stop every registered consumer, then disconnect the producer and admin.
+   * Stop every registered consumer and every consumer still starting (see
+   * {@link consume}), then disconnect the producer and admin.
    * Consumers go first so in-flight DLQ/retry forwards can still use the
    * producer. Uses allSettled so one failure doesn't stop the rest from being
    * torn down; failures are logged, not thrown.
    */
   async disconnect(): Promise<void> {
     this.logger.info("Disconnecting KafkaService resources");
-    const consumerResults = await Promise.allSettled(this.consumers.map((c) => c.stop()));
+    const starting = [...this.starting];
+    this.starting.clear();
+    const consumerResults = await Promise.allSettled([...this.consumers, ...starting].map((c) => c.stop()));
     const results = await Promise.allSettled([this.producer.disconnect(), this.admin.disconnect()]);
 
     for (const result of [...consumerResults, ...results]) {
@@ -191,5 +217,13 @@ export class KafkaService {
    */
   shutdownOnSignals(options: ShutdownOptions = {}): () => void {
     return shutdownOnSignals(() => this.disconnect(), this.logger, options);
+  }
+}
+
+/** consume() was still starting the consumer when disconnect() ran. */
+class DisconnectedWhileStartingError extends Error {
+  constructor(groupId: string) {
+    super(`kafka-kit: KafkaService disconnected while the consumer for group '${groupId}' was starting`);
+    this.name = "DisconnectedWhileStartingError";
   }
 }

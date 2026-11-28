@@ -67,3 +67,26 @@ export function isGroupMembershipError(error: unknown): boolean {
     GROUP_MEMBERSHIP_ERRORS.has(String((error as { type?: unknown }).type))
   );
 }
+
+/**
+ * Thrown by the consumer, before the handler runs, when the message's dedup
+ * key is claimed by a delivery still in progress (e.g. on the consumer that
+ * owned the partition before a rebalance). It is retriable: the message is
+ * left uncommitted, so kafkajs redelivers it, and it runs once that claim is
+ * released or its lease expires. The message holds no payload bytes.
+ */
+export class DedupInFlightError extends Error {
+  constructor(
+    public readonly groupId: string,
+    /** Topic the message was read from. */
+    public readonly topic: string,
+    public readonly partition: number,
+    public readonly offset: string
+  ) {
+    super(
+      `kafka-kit: dedup key of the message on topic '${topic}' partition ${partition} offset ${offset} ` +
+        `is claimed by an in-flight delivery of group '${groupId}'; leaving it for redelivery`
+    );
+    this.name = "DedupInFlightError";
+  }
+}

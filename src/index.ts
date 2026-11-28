@@ -29,6 +29,7 @@ export type {
   ConsumerHandler,
   ConsumerOptions,
   ConsumerRetryPolicy,
+  DedupClaim,
   DedupOptions,
   DedupStore,
   DlqRetryPolicy,

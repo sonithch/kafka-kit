@@ -249,7 +249,8 @@ await kafka.consume<Order>({
   // dlqTopic defaults to "orders.created.dlq" (created if missing)
   fromBeginning: true, // a new group reads existing messages; default false skips them
   handler: async (order, message, { heartbeat }) => {
-    // message: { key, headers, offset, timestamp }, all strings
+    // message: { key, headers, offset, timestamp } as strings, plus message.raw:
+    // the kafkajs message as received (raw value bytes, Buffer header values)
     if (!order.orderId) {
       throw new NonRetryableError("Missing orderId in payload"); // goes to the DLQ
     }
@@ -319,20 +320,33 @@ await kafka.consume({
 });
 ```
 
-The claim is a lease for the session timeout, so a crash mid-handler does not lose the redelivered message. A failed handler releases its claim, so retries still run. Keys are `${groupId}:${eventId}`. For several replicas, implement `DedupStore` on a shared store. A Redis recipe (`redis` is any client with a `set`/`del` API, for example ioredis):
+`claim()` tells three cases apart:
+- `"acquired"`: the key was free. The handler runs, and the key is completed on success or released on failure.
+- `"completed"`: the event was processed before. The message is a duplicate: it is committed without calling the handler.
+- `"in-flight"`: another delivery holds the claim, for example the consumer that owned the partition before a rebalance. That delivery can still fail, so the message is **not** committed. kafka-kit logs a warning (without the payload) and throws, so kafkajs redelivers the message later. It runs once the other delivery releases its claim or the lease expires.
+
+The claim is a lease of the session timeout plus the longest in-place retry backoff of `retry` (for example 30000 + 200 + 400 ms with the defaults and `retry: {}`), so a crash mid-handler does not lose the redelivered message. A failed handler releases its claim, so retries still run. Keys are `${groupId}:${eventId}`. For several replicas, implement `DedupStore` on a shared store. A Redis recipe (`redis` is any client with a `set`/`get`/`del` API, for example ioredis):
 
 ```typescript
 import type { DedupStore } from "kafka-kit-js";
 
 declare const redis: {
   set(key: string, value: string, mode: "PX", ms: number, flag?: "NX"): Promise<"OK" | null>;
+  get(key: string): Promise<string | null>;
   del(key: string): Promise<number>;
 };
 
+const CLAIMED = "claimed";
 const COMPLETED = "done";
 const redisDedupStore: DedupStore = {
-  // SET key claimed NX PX lease: only one consumer wins the claim.
-  claim: async (key, leaseMs) => (await redis.set(key, "claimed", "PX", leaseMs, "NX")) === "OK",
+  // SET key claimed NX PX lease: only one consumer wins the claim. On a lost
+  // race, GET tells a completed key from one an in-flight delivery holds. A key
+  // that expired between the two calls reads as null: report "in-flight", so the
+  // message is redelivered and claimed then.
+  claim: async (key, leaseMs) => {
+    if ((await redis.set(key, CLAIMED, "PX", leaseMs, "NX")) === "OK") return "acquired";
+    return (await redis.get(key)) === COMPLETED ? "completed" : "in-flight";
+  },
   // SET key done PX ttl: keep the processed id.
   complete: async (key, ttlMs) => void (await redis.set(key, COMPLETED, "PX", ttlMs)),
   // DEL key: let a retry run. (A strict version checks that the value is still "claimed", e.g. in a Lua script.)
@@ -615,6 +629,20 @@ See [CHANGELOG.md](CHANGELOG.md). In short:
 - A `SyntaxError` thrown by your handler is now retried, not sent to the DLQ. Throw `NonRetryableError` for permanent failures.
 - A failed first connect rejects with `KafkaConnectionError`, not the raw kafkajs error. The kafkajs error is in `.cause`.
 - Every published message, retry hop and DLQ record has an `x-event-id` header. Set `eventIds: false` if a consumer checks for exact headers.
+- The handler's second argument is a `ConsumedMessage` (string `key`, string `headers`, `offset`, `timestamp`), not the kafkajs `KafkaMessage`. The kafkajs message is in `message.raw`: change `rawMessage.value` to `message.raw.value` (and Buffer headers to `message.raw.headers`).
+- `publish({ compression })` is removed: one codec per client. Set `defaultCompression` on the `KafkaService`, or use a second `KafkaService` for another codec. Passing `compression` now throws.
+- `allowAutoTopicCreation` is removed: topics are never auto-created. Create them with `ensureTopics()` (`consume()` creates the retry topics and the DLQ). Passing it to `new KafkaService()` or `consume()` now throws.
+- The default replication factor of created topics is `-1` (the broker's `default.replication.factor`), not `1`. Set `KAFKA_REPLICATION_FACTOR=1` or `replicationFactor: 1` to keep the 0.1 behavior.
+- These runtime exports are removed. Use the replacement:
+
+  | 0.1 export | Replacement |
+  |---|---|
+  | `Producer`, `ProducerOptions` | `kafka.publish()` on a `KafkaService` |
+  | `Consumer` (class value) | `kafka.consume()`, which returns the consumer. `Consumer` stays exported as a type. |
+  | `createKafkaClient()` | `new KafkaService({ brokers, ssl, sasl, preset })`, or pass your own kafkajs client as `kafka` |
+  | `getBrokerList()` | `brokers`, or the `KAFKA_BROKERS` env var (read by `KafkaService` and `fromEnv()`) |
+  | `getTopicConfig()` | `ensureTopics([{ topic, partitions, replicationFactor }])`, or the `KAFKA_PARTITIONS` / `KAFKA_REPLICATION_FACTOR` env vars |
+  | `DEFAULT_TOPIC_PARTITIONS`, `DEFAULT_TOPIC_REPLICATION_FACTOR` | Documented defaults: 16 partitions, replication factor `-1` |
 
 ---
 

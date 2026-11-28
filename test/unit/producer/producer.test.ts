@@ -15,6 +15,27 @@ describe("Producer construction", () => {
   });
 });
 
+describe("Producer.publish removed 0.1 options", () => {
+  it("rejects a per-call compression from a JavaScript caller instead of ignoring it", async () => {
+    const fake = makeFakeKafka();
+    const producer = new Producer(fake.kafka);
+    const options = { topic: "orders", messages: [{ value: "a" }], compression: CompressionTypes.GZIP };
+    await assert.rejects(
+      producer.publish(options),
+      /'compression' was removed in 0\.2\.0.*topic 'orders'.*'defaultCompression'/
+    );
+    assert.equal(fake.producer.sendCalls.length, 0);
+  });
+
+  it("accepts an explicit compression: undefined", async () => {
+    const fake = makeFakeKafka();
+    const producer = new Producer(fake.kafka);
+    const options = { topic: "orders", messages: [{ value: "a" }], compression: undefined };
+    await producer.publish(options);
+    assert.equal(fake.producer.sendCalls.length, 1);
+  });
+});
+
 describe("Producer.publish compression", () => {
   it("defaults to no compression when none is set", async () => {
     const fake = makeFakeKafka();

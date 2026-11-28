@@ -7,7 +7,7 @@ import { emitSend } from "../plugins/run.js";
 import { EVENT_ID_HEADER } from "../shared/headers.js";
 import { createLogger, type Logger } from "../shared/logger.js";
 import type { ProducerOptions, PublishMessage, PublishOptions } from "./types.js";
-import { hasNonBlankOption } from "../shared/validate.js";
+import { hasNonBlankOption, rejectRemovedOption } from "../shared/validate.js";
 import { KafkaConnectionError } from "../client/errors.js";
 import { serializeValue } from "./serialize.js";
 
@@ -73,6 +73,8 @@ export class Producer {
    * `eventIds` is false.
    *
    * @throws {Error} If `topic` is empty or `messages` is empty/not an array.
+   * @throws {Error} If a JavaScript caller passes the per-call `compression`
+   *   removed in 0.2.0 (set `defaultCompression` on the KafkaService instead).
    * @throws {KafkaConnectionError} If connecting fails; logged first, like a send error.
    * @throws Rethrows the underlying kafkajs send error after logging it (e.g.
    *   KafkaJSNotImplemented if `defaultCompression` names an unregistered codec).
@@ -85,6 +87,12 @@ export class Producer {
     if (!Array.isArray(options.messages) || options.messages.length === 0) {
       throw new Error("kafka-kit: publish() options must include a non-empty 'messages' array");
     }
+    rejectRemovedOption(
+      options,
+      "compression",
+      `publish() to topic '${options.topic}'`,
+      "set 'defaultCompression' on the KafkaService (one codec per client)"
+    );
     return this.send(options, "publish");
   }
 

@@ -21,7 +21,7 @@ function makeFakeKafka() {
   const rawConsumer = {
     connect: async () => {},
     events: {},
-    on: () => {},
+    on: () => () => {},
     subscribe: async () => {},
     run: async (opts: { eachMessage: EachMessageFn }) => {
       eachMessage = opts.eachMessage;
@@ -116,7 +116,30 @@ describe("Consumer construction", () => {
   });
 });
 
+describe("Consumer removed 0.1 options", () => {
+  it("rejects allowAutoTopicCreation from a JavaScript caller instead of ignoring it", () => {
+    const { kafka } = makeFakeKafka();
+    const options = { ...baseOptions(), allowAutoTopicCreation: true } as ConsumerOptions;
+    assert.throws(
+      () => new Consumer(kafka, options),
+      /'allowAutoTopicCreation' was removed in 0\.2\.0.*group 'test-group'|group 'test-group'.*'allowAutoTopicCreation' was removed in 0\.2\.0/
+    );
+  });
+});
+
 describe("Consumer.start", () => {
+  it("passes the exact kafkajs message as message.raw, so the value and Buffer headers stay readable", async () => {
+    const { kafka, deliver } = makeFakeKafka();
+    const seen: unknown[] = [];
+    const consumer = new Consumer(kafka, baseOptions());
+    await consumer.start(async (_payload, message) => {
+      seen.push(message.raw);
+    });
+    const raw = { value: Buffer.from("{}"), headers: { bin: Buffer.from([0xff]) }, offset: "1" };
+    await deliver(raw);
+    assert.equal(seen[0], raw);
+  });
+
   it("rejects a missing or invalid handler", async () => {
     const { kafka } = makeFakeKafka();
     const consumer = new Consumer(kafka, baseOptions());

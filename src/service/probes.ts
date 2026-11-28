@@ -1,11 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ClusterHealth } from "../admin/types.js";
 import type { ConsumerStageStatus } from "../consumer/consumer.js";
-import { PROBE_MAX_CONSECUTIVE_RESTARTS } from "../shared/defaults.js";
+import { HTTP_STATUS_OK, HTTP_STATUS_SERVICE_UNAVAILABLE, PROBE_MAX_CONSECUTIVE_RESTARTS } from "../shared/defaults.js";
 import type { ProbeOptions, ProbeResult, Probes } from "./types.js";
-
-const HTTP_OK = 200;
-const HTTP_UNAVAILABLE = 503;
 
 /** What {@link createProbes} reads on every check. */
 export interface ProbeSources {
@@ -50,7 +47,9 @@ export function createProbes(sources: ProbeSources, options?: ProbeOptions): Pro
     (kind: "readiness" | "liveness") =>
     (_req: IncomingMessage, res: ServerResponse): void => {
       const send = (result: ProbeResult) => {
-        res.writeHead(result.ok ? HTTP_OK : HTTP_UNAVAILABLE, { "content-type": "application/json" });
+        res.writeHead(result.ok ? HTTP_STATUS_OK : HTTP_STATUS_SERVICE_UNAVAILABLE, {
+          "content-type": "application/json",
+        });
         res.end(JSON.stringify(result));
       };
       if (kind === "liveness") {

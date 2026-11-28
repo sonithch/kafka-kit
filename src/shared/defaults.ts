@@ -116,6 +116,15 @@ export const DEFAULT_MEMORY_DEDUP_MAX_ENTRIES = 100_000;
 /** A rejected eachMessage is redelivered this many times, then recorded in `broker.errors`. */
 export const DEFAULT_MEMORY_BROKER_MAX_REDELIVERIES = 10;
 
+// Units and protocol limits
+export const MS_PER_SECOND = 1000;
+/** Highest TCP port number. */
+export const MAX_TCP_PORT = 65_535;
+/** HTTP status a probe handler sends when the check passes. */
+export const HTTP_STATUS_OK = 200;
+/** HTTP status a probe handler sends when the check fails. */
+export const HTTP_STATUS_SERVICE_UNAVAILABLE = 503;
+
 // Config resolution
 /** `presetName` in logs and errors when KafkaServiceOptions has no preset. */
 export const PRESET_NAME_CUSTOM = "custom";

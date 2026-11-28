@@ -16,6 +16,8 @@ export class CrashRecovery {
   private count = 0;
   private timer: NodeJS.Timeout | undefined;
   private stopped = false;
+  /** Remove the GROUP_JOIN and CRASH listeners; called by {@link stop}. */
+  private readonly removeListeners: (() => void)[];
 
   /**
    * @param onEvent Called on each group join, crash (also ones kafkajs
@@ -28,16 +30,17 @@ export class CrashRecovery {
     private readonly logger: Logger,
     private readonly onEvent: (type: RecoveryEvent, restarts: number) => void = () => undefined
   ) {
-    raw.on(raw.events.GROUP_JOIN, () => {
-      if (this.stopped) return;
-      this.count = 0;
-      this.onEvent("joined", 0);
-    });
-    raw.on(raw.events.CRASH, ({ payload }) => {
-      if (this.stopped) return;
-      this.onEvent("crashed", this.count);
-      if (!payload.restart) this.schedule(payload.error);
-    });
+    this.removeListeners = [
+      // stop() removes both listeners, so neither runs after it.
+      raw.on(raw.events.GROUP_JOIN, () => {
+        this.count = 0;
+        this.onEvent("joined", 0);
+      }),
+      raw.on(raw.events.CRASH, ({ payload }) => {
+        this.onEvent("crashed", this.count);
+        if (!payload.restart) this.schedule(payload.error);
+      }),
+    ];
   }
 
   /** Consecutive restarts since the group was last joined. */
@@ -69,9 +72,11 @@ export class CrashRecovery {
     }, delayMs);
   }
 
-  /** Cancel any pending restart and ignore later crashes and joins. */
+  /** Cancel any pending restart and remove the kafkajs listeners, so later crashes and joins are ignored. */
   stop(): void {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
+    for (const remove of this.removeListeners) remove();
+    this.removeListeners.length = 0;
   }
 }

@@ -6,7 +6,7 @@ import type { Logger } from "../shared/logger.js";
 import { DEFAULT_DEDUP_TTL_MS } from "../shared/defaults.js";
 import type { ForwardParams } from "./forward.js";
 import type { ConsumedMessage, ConsumerHandler, ConsumerOptions } from "./types.js";
-import { DeserializationError, isGroupMembershipError } from "./errors.js";
+import { DedupInFlightError, DeserializationError, isGroupMembershipError } from "./errors.js";
 import { forwardFailedMessage } from "./forward.js";
 import { toConsumedMessage } from "./message.js";
 import { messageDedupKey } from "./dedup.js";
@@ -26,7 +26,10 @@ export interface MessageHandlerDeps {
   retryDelaysMs: number[];
   /** Delivery hooks (wrapDelivery, onDeliveryResult). Default: none. */
   plugins?: readonly KafkaKitPlugin[] | undefined;
-  /** Dedup claim lease in ms: the consumer session timeout. Only used with `options.dedup`. */
+  /**
+   * Dedup claim lease in ms: the session timeout plus the longest in-place
+   * retry backoff (see maxInPlaceBackoffMs). Only used with `options.dedup`.
+   */
   dedupLeaseMs: number;
 }
 
@@ -114,8 +117,9 @@ interface Delivery<T> {
 }
 
 /**
- * One delivery: claim the dedup key (a duplicate is committed without
- * calling the handler), JSON-parse the value (tombstones pass through as
+ * One delivery: claim the dedup key (a completed key is a duplicate and is
+ * committed without calling the handler; a key held by an in-flight delivery
+ * throws {@link DedupInFlightError}, so kafkajs redelivers it), JSON-parse the value (tombstones pass through as
  * `null`), run the handler with in-place retries, then complete the key, or
  * release it and route the failure via {@link routeFailure}.
  *
@@ -131,14 +135,18 @@ async function deliver<T>(d: Delivery<T>): Promise<{ outcome: DeliveryOutcome; e
   const dedup = options.dedup;
   const key = dedup ? messageDedupKey(dedup.key, options.groupId, consumed) : undefined;
 
-  if (dedup && key !== undefined && !(await dedup.store.claim(key, deps.dedupLeaseMs))) {
-    logger.debug?.("Skipping duplicate message", {
-      topic,
-      partition,
-      offset: message.offset,
-      groupId: options.groupId,
-    });
-    return { outcome: "duplicate" };
+  if (dedup && key !== undefined) {
+    const claim = await dedup.store.claim(key, deps.dedupLeaseMs);
+    const where = { topic, partition, offset: message.offset, groupId: options.groupId };
+    if (claim === "completed") {
+      logger.debug?.("Skipping duplicate message", where);
+      return { outcome: "duplicate" };
+    }
+    if (claim === "in-flight") {
+      // Another delivery (e.g. before a rebalance) may still fail: never commit here.
+      logger.warn("Dedup key is claimed by an in-flight delivery; leaving the message for redelivery", where);
+      throw new DedupInFlightError(options.groupId, topic, partition, message.offset);
+    }
   }
 
   try {
@@ -149,7 +157,7 @@ async function deliver<T>(d: Delivery<T>): Promise<{ outcome: DeliveryOutcome; e
         d.attempts++;
         return handler(parsed, consumed, context);
       },
-      { policy: options.retry, isPoisonPill: deps.isPoisonPill, heartbeat, logger, topic }
+      { policy: options.retry, isPoisonPill: deps.isPoisonPill, heartbeat, logger, topic, signal: deps.signal }
     );
   } catch (err) {
     d.handlerError = err;
@@ -158,6 +166,8 @@ async function deliver<T>(d: Delivery<T>): Promise<{ outcome: DeliveryOutcome; e
         logStoreError(logger, "release", topic, storeError);
       });
     }
+    // Stopping: leave the message uncommitted (it is redelivered after a restart), never route it.
+    if (deps.signal?.aborted) throw err;
     const kind = await routeFailure(deps, { stage, topic, partition, message, error: err, heartbeat });
     return { outcome: kind === "retry" ? "retried" : "dlq", error: err };
   }
@@ -226,6 +236,7 @@ async function routeFailure(deps: MessageHandlerDeps, failure: Failure): Promise
       logger,
       heartbeat,
       retry: options.dlqRetry,
+      signal: deps.signal,
       ...route,
     });
     return route.kind;

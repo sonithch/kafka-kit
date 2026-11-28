@@ -11,11 +11,13 @@ export function toStringHeaders(headers?: KafkaMessage["headers"]): Record<strin
   return result;
 }
 
+/** The handler's view of `message`: key and headers as strings, and `raw` as the same object. */
 export function toConsumedMessage(message: KafkaMessage): ConsumedMessage {
   return {
     key: message.key?.toString() ?? null,
     headers: toStringHeaders(message.headers),
     offset: message.offset,
     timestamp: message.timestamp,
+    raw: message,
   };
 }

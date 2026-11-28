@@ -35,7 +35,19 @@ describe("toConsumedMessage", () => {
       headers: { h: "v" },
       offset: "12",
       timestamp: "1700000000000",
+      raw: message,
     });
+  });
+
+  it("keeps the exact kafkajs message as raw, for the value and Buffer headers", () => {
+    const message = {
+      key: null,
+      value: Buffer.from("{}"),
+      headers: { h: Buffer.from([0xff]) },
+      offset: "1",
+      timestamp: "0",
+    } as unknown as KafkaMessage;
+    assert.equal(toConsumedMessage(message).raw, message);
   });
 
   it("maps a missing key to null", () => {

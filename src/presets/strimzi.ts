@@ -1,6 +1,6 @@
 import type { KafkaConfig } from "kafkajs";
 import type { Preset } from "../connection/types.js";
-import { DEFAULT_TOPIC_REPLICATION_FACTOR, STRIMZI_DEFAULT_PORT } from "../shared/defaults.js";
+import { DEFAULT_TOPIC_REPLICATION_FACTOR, MAX_TCP_PORT, STRIMZI_DEFAULT_PORT } from "../shared/defaults.js";
 import {
   type Bootstrap,
   fail,
@@ -14,7 +14,6 @@ import {
 import { readPem, readSecretFile } from "./files.js";
 
 const NAME = "strimzi";
-const MAX_PORT = 65_535;
 
 /** mTLS with a `type: tls` KafkaUser. Each PEM takes the text or a file path, not both. */
 export interface StrimziTlsAuth {
@@ -119,7 +118,7 @@ function strimziBrokers(o: StrimziPresetOptions): string[] {
   if (cluster === undefined) fail(NAME, "requires 'bootstrap', or 'cluster' and 'namespace'");
   if (namespace === undefined) fail(NAME, "requires 'namespace' with 'cluster'");
   const port = optionalPositiveInt(NAME, "port", o.port) ?? STRIMZI_DEFAULT_PORT;
-  if (port > MAX_PORT) fail(NAME, `'port' must be at most ${MAX_PORT}`);
+  if (port > MAX_TCP_PORT) fail(NAME, `'port' must be at most ${MAX_TCP_PORT}`);
   return [`${cluster}-kafka-bootstrap.${namespace}.svc:${port}`];
 }
 

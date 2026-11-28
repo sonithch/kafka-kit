@@ -18,42 +18,43 @@ const message = (headers: Record<string, string>): ConsumedMessage => ({
   headers,
   offset: "0",
   timestamp: "0",
+  raw: { key: null, value: null, headers: {}, offset: "0", timestamp: "0", attributes: 0 },
 });
 
 describe("memoryDedupStore", () => {
-  it("rejects a second claim of the same key while the lease holds", async () => {
+  it("reports a second claim of the same key as in-flight while the lease holds", async () => {
     const store = memoryDedupStore();
-    assert.equal(await store.claim("g:1", 30_000), true);
-    assert.equal(await store.claim("g:1", 30_000), false);
-    assert.equal(await store.claim("g:2", 30_000), true);
+    assert.equal(await store.claim("g:1", 30_000), "acquired");
+    assert.equal(await store.claim("g:1", 30_000), "in-flight");
+    assert.equal(await store.claim("g:2", 30_000), "acquired");
   });
 
   it("lets a re-claim succeed once the lease expires (crash mid-handler)", async () => {
     const c = clock();
     const store = createMemoryDedupStore({ now: c.now });
-    assert.equal(await store.claim("g:1", 100), true);
+    assert.equal(await store.claim("g:1", 100), "acquired");
     c.advance(99);
-    assert.equal(await store.claim("g:1", 100), false);
+    assert.equal(await store.claim("g:1", 100), "in-flight");
     c.advance(1);
-    assert.equal(await store.claim("g:1", 100), true);
+    assert.equal(await store.claim("g:1", 100), "acquired");
   });
 
-  it("rejects claims of a completed key until its ttl passes", async () => {
+  it("reports a completed key as completed until its ttl passes", async () => {
     const c = clock();
     const store = createMemoryDedupStore({ now: c.now });
     await store.claim("g:1", 100);
     await store.complete("g:1", 1_000);
     c.advance(500);
-    assert.equal(await store.claim("g:1", 100), false, "the lease ended, but the key is completed");
+    assert.equal(await store.claim("g:1", 100), "completed", "the lease ended, but the key is completed");
     c.advance(500);
-    assert.equal(await store.claim("g:1", 100), true);
+    assert.equal(await store.claim("g:1", 100), "acquired");
   });
 
   it("frees a claim on release, so a retry can run", async () => {
     const store = memoryDedupStore();
     await store.claim("g:1", 30_000);
     await store.release("g:1");
-    assert.equal(await store.claim("g:1", 30_000), true);
+    assert.equal(await store.claim("g:1", 30_000), "acquired");
   });
 
   it("keeps a completed key on release", async () => {
@@ -61,7 +62,7 @@ describe("memoryDedupStore", () => {
     await store.claim("g:1", 30_000);
     await store.complete("g:1", 30_000);
     await store.release("g:1");
-    assert.equal(await store.claim("g:1", 30_000), false);
+    assert.equal(await store.claim("g:1", 30_000), "completed");
     await store.release("unknown");
   });
 
@@ -71,9 +72,9 @@ describe("memoryDedupStore", () => {
     await store.claim("b", 30_000);
     await store.complete("a", 30_000); // refreshes "a": "b" is now the oldest
     await store.claim("c", 30_000);
-    assert.equal(await store.claim("a", 30_000), false);
-    assert.equal(await store.claim("c", 30_000), false);
-    assert.equal(await store.claim("b", 30_000), true, "b was evicted");
+    assert.equal(await store.claim("a", 30_000), "completed");
+    assert.equal(await store.claim("c", 30_000), "in-flight");
+    assert.equal(await store.claim("b", 30_000), "acquired", "b was evicted");
   });
 
   it("rejects a maxEntries that is not a positive integer", () => {

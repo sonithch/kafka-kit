@@ -1,5 +1,6 @@
 import type { KafkaConfig } from "kafkajs";
 import type { Preset } from "../connection/types.js";
+import { MAX_TCP_PORT } from "../shared/defaults.js";
 import { aiven } from "./aiven.js";
 import { azureEventHubs } from "./azure-event-hubs.js";
 import { confluentCloud } from "./confluent-cloud.js";
@@ -14,7 +15,6 @@ import { warpstream } from "./warpstream.js";
 const SCRAM: readonly ScramMechanism[] = ["scram-sha-256", "scram-sha-512"];
 const SASL_MECHANISMS = ["plain", ...SCRAM] as const;
 const MSK_HINT = "import { mskEnvPresets } from 'kafka-kit-js/presets/msk' and pass fromEnv({ extend: mskEnvPresets })";
-const MAX_PORT = 65_535;
 
 /** Options for {@link fromEnv}. */
 export interface FromEnvOptions {
@@ -193,7 +193,7 @@ function strimziFromEnv(env: PresetEnv): Preset {
   }
   const portText = envValue(env, "KAFKA_STRIMZI_PORT");
   const port = portText === undefined ? undefined : Number(portText);
-  if (port !== undefined && !(Number.isInteger(port) && port >= 1 && port <= MAX_PORT)) {
+  if (port !== undefined && !(Number.isInteger(port) && port >= 1 && port <= MAX_TCP_PORT)) {
     throw new Error("kafka-kit: env var KAFKA_STRIMZI_PORT must be a port number");
   }
   const ca = envPem(env, "KAFKA_CA");

@@ -146,3 +146,23 @@ describe("Consumer crash recovery", () => {
     await consumer.stop();
   });
 });
+
+describe("Consumer crash-recovery listeners", () => {
+  it("removes its GROUP_JOIN and CRASH listeners on stop, so N stop/start cycles keep one of each", async () => {
+    const fake = makeFakeKafka();
+    const consumer = new Consumer(
+      fake.kafka,
+      { groupId: "g", topic: "orders" },
+      { logger: { info: () => {}, warn: () => {}, error: () => {} } }
+    );
+    const raw = fake.consumers[0];
+    for (let i = 0; i < 5; i++) {
+      await consumer.start(async () => {});
+      assert.equal(raw.listenerCount(raw.events.CRASH), 1);
+      assert.equal(raw.listenerCount(raw.events.GROUP_JOIN), 1);
+      await consumer.stop();
+      assert.equal(raw.listenerCount(raw.events.CRASH), 0);
+      assert.equal(raw.listenerCount(raw.events.GROUP_JOIN), 0);
+    }
+  });
+});

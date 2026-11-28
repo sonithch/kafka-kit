@@ -17,6 +17,8 @@ export interface RunWithRetriesParams {
   heartbeat: () => Promise<void>;
   logger: Logger;
   topic: string;
+  /** Aborted when the consumer stops: ends the backoff early and calls `fn` no more. Default: none. */
+  signal?: AbortSignal | undefined;
 }
 
 /**
@@ -26,9 +28,10 @@ export interface RunWithRetriesParams {
  *
  * @throws The last error once attempts are exhausted, a poison pill or group
  *   membership error immediately, or heartbeat()'s error during a rebalance.
+ * @throws `signal.reason` as soon as `signal` aborts during a backoff; `fn` is not called again.
  */
 export async function runWithRetries(fn: () => Promise<void>, params: RunWithRetriesParams): Promise<void> {
-  const { policy, isPoisonPill, heartbeat, logger, topic } = params;
+  const { policy, isPoisonPill, heartbeat, logger, topic, signal } = params;
   const attempts = policy ? (policy.attempts ?? DEFAULT_RETRY_ATTEMPTS) : 1;
   const backoffMs = policy?.backoffMs ?? DEFAULT_RETRY_BACKOFF_MS;
   const jitter = policy?.jitter ?? true;
@@ -41,10 +44,22 @@ export async function runWithRetries(fn: () => Promise<void>, params: RunWithRet
       if (attempt >= attempts || isPoisonPill(err) || isGroupMembershipError(err)) throw err;
       logger.warn("Handler failed, retrying in place", { topic, attempt, error: String(err) });
       const delayMs = backoffMs * 2 ** (attempt - 1);
-      await sleep(jitter ? withJitter(delayMs) : delayMs);
+      await sleep(jitter ? withJitter(delayMs) : delayMs, signal);
       await heartbeat();
     }
   }
+}
+
+/**
+ * Longest total in-place backoff of `policy`, in ms: the un-jittered sum of
+ * `backoffMs * 2^(n-1)` over the waits between attempts. 0 without a policy.
+ */
+export function maxInPlaceBackoffMs(policy: ConsumerRetryPolicy | undefined): number {
+  if (!policy) return 0;
+  const attempts = policy.attempts ?? DEFAULT_RETRY_ATTEMPTS;
+  const backoffMs = policy.backoffMs ?? DEFAULT_RETRY_BACKOFF_MS;
+  // Sum of backoffMs * 2^(n-1) for n = 1 .. attempts-1.
+  return backoffMs * (2 ** Math.max(attempts - 1, 0) - 1);
 }
 
 /**

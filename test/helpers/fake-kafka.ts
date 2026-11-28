@@ -35,7 +35,10 @@ export interface FakeRawConsumer {
   /** Called on disconnect, e.g. to record shutdown order. */
   onDisconnect?: () => void;
   events: { CRASH: string; GROUP_JOIN: string };
-  on: (event: string, listener: (e: { payload: Record<string, unknown> }) => void) => void;
+  /** Like kafkajs: returns a function that removes the listener. */
+  on: (event: string, listener: (e: { payload: Record<string, unknown> }) => void) => () => void;
+  /** Number of listeners registered for `event`. */
+  listenerCount: (event: string) => number;
   /** Fire a kafkajs instrumentation event at the registered listeners. */
   emit: (event: string, payload: Record<string, unknown>) => void;
   connectCalls: number;
@@ -94,7 +97,11 @@ export function makeFakeRawConsumer(): FakeRawConsumer {
     events: { CRASH: "consumer.crash", GROUP_JOIN: "consumer.group_join" },
     on: (event, listener) => {
       (listeners[event] ??= []).push(listener);
+      return () => {
+        listeners[event] = listeners[event]?.filter((l) => l !== listener);
+      };
     },
+    listenerCount: (event) => listeners[event]?.length ?? 0,
     emit: (event, payload) => {
       listeners[event]?.forEach((l) => {
         l({ payload });

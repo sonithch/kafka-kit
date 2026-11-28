@@ -62,9 +62,10 @@ export function createMemoryDedupStore(options: {
 
   return {
     claim: (key, leaseMs) => {
-      if (live(key)) return Promise.resolve(false);
+      const entry = live(key);
+      if (entry) return Promise.resolve(entry.state === "completed" ? "completed" : "in-flight");
       put(key, { state: "claimed", expiresAt: now() + leaseMs });
-      return Promise.resolve(true);
+      return Promise.resolve("acquired");
     },
     complete: (key, ttlMs) => {
       put(key, { state: "completed", expiresAt: now() + ttlMs });

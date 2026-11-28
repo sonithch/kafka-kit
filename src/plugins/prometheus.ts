@@ -5,7 +5,7 @@
  */
 
 import { Counter, Histogram, register } from "prom-client";
-import { DEFAULT_METRICS_PREFIX } from "../shared/defaults.js";
+import { DEFAULT_METRICS_PREFIX, MS_PER_SECOND } from "../shared/defaults.js";
 import type { KafkaKitPlugin } from "./types.js";
 
 /**
@@ -25,8 +25,6 @@ export interface PrometheusOptions {
   /** Prefix of every metric name. Default "kafka_kit_". */
   prefix?: string | undefined;
 }
-
-const MS_PER_SECOND = 1000;
 
 /**
  * Prometheus metrics plugin for `KafkaServiceOptions.plugins`. Metrics (with

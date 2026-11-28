@@ -1,0 +1,117 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1" # weekly: new CVEs land without code changes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep:
+    name: Semgrep
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to code scanning
+    container:
+      image: semgrep/semgrep:1.178.0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Scan
+        run: >
+          semgrep scan --metrics=off --error
+          --config p/default --config p/typescript --config p/nodejs
+          --config p/secrets --config p/github-actions
+          --sarif --output semgrep.sarif
+
+      - name: Upload to code scanning
+        if: always() && hashFiles('semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  dependency-check:
+    name: OWASP Dependency-Check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      # Required by Dependency-Check 13 (free: https://nvd.nist.gov/developers/request-an-api-key).
+      NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+    steps:
+      - name: Skip without NVD_API_KEY
+        if: env.NVD_API_KEY == ''
+        run: echo "::notice::NVD_API_KEY is not set; skipping OWASP Dependency-Check."
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: env.NVD_API_KEY != ''
+
+      # The NVD database is large and rate-limited; keep it between runs and only fetch updates.
+      - name: Restore NVD database
+        if: env.NVD_API_KEY != ''
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.dependency-check-data
+          key: dependency-check-${{ github.run_id }}
+          restore-keys: dependency-check-
+
+      - name: Scan
+        if: env.NVD_API_KEY != ''
+        run: |
+          mkdir -p ~/.dependency-check-data reports
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$PWD:/src:ro" -v "$PWD/reports:/report" \
+            -v "$HOME/.dependency-check-data:/usr/share/dependency-check/data" \
+            owasp/dependency-check:13.0.0 \
+            --scan /src --project kafka-kit --out /report --nvdApiKey "$NVD_API_KEY" \
+            --format SARIF --format HTML --disableOssIndex --failOnCVSS 7
+
+      - name: Upload to code scanning
+        if: always() && hashFiles('reports/dependency-check-report.sarif') != ''
+        uses: github/codeql-action/upload-sarif@24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3
+        with:
+          sarif_file: reports/dependency-check-report.sarif
+          category: dependency-check
+
+  sonarqube:
+    name: SonarQube Cloud
+    runs-on: ubuntu-latest
+    env:
+      # Unset until the project is set up in SonarQube Cloud, and on PRs from forks.
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+    steps:
+      - name: Skip without SONAR_TOKEN
+        if: env.SONAR_TOKEN == ''
+        run: echo "::notice::SONAR_TOKEN is not set; skipping SonarQube Cloud analysis."
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: env.SONAR_TOKEN != ''
+        with:
+          fetch-depth: 0 # full history for blame and new-code detection
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: env.SONAR_TOKEN != ''
+        with:
+          node-version: 22.x
+          cache: "npm"
+
+      - name: Install dependencies
+        if: env.SONAR_TOKEN != ''
+        run: npm ci
+
+      - name: Unit tests with coverage
+        if: env.SONAR_TOKEN != ''
+        run: npm run test:coverage
+
+      - name: Analyze
+        if: env.SONAR_TOKEN != ''
+        uses: SonarSource/sonarqube-scan-action@ba9859eae8dd6bd29e412f25ddbbef3d032000f4 # v8.2.2
